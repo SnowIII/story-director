@@ -151,15 +151,16 @@ export function affinityContract(profiles,snapshot,byExtra=false) {
         lockRequired:p.mode==='coop' && (Object.values(p.events).some(e=>!isTerminalEvent(e)) || p.rank<p.rankCount && p.affinity>=p.thresholds[p.rank]),
         unlockAfterArchive:!!p.unlockAfterArchive}));
     const first=actors[0],path='/故事导演/Coop/角色/'+first.mvuKey.replace(/~/g,'~0').replace(/\//g,'~1');
+    const patchTag=snapshot?.patchTag || 'JSONPatch';
     return ['【Coop 角色数值更新】好感度与好感锁定以 MVU 为唯一来源，只更新下列 mvuKey 对应的两个字段：',JSON.stringify(actors),
         '同一人的主名与别名只处理一次；不新建人物。指代不明时保持原值，不凭代词或共用姓氏猜测。只有本轮真实行动才产生变化：闲聊0，体贴+1，理解／实际帮助+2，重要支持+3～5，冒犯−1～−3，严重背叛−5～−10。重复夸奖或旧行动不重复计分。',
         '未锁定时计算 0～100 的整数最终值；coop 模式达到 nextThreshold 就封顶到该门槛并锁定，满阶不再新增门槛锁。超过100强制按100处理。',
         'lockRequired=true 但 locked=false 表示门槛或未完成事件的锁定漏写；本轮先补写好感锁定=true，不因本轮互动增减好感，超过下一阶门槛时只封顶，不补分。',
         'locked=true 时好感保持不变，正负变化都不累积、不补发。只有 unlockAfterArchive=true 才解除锁定，解锁当轮好感保持原值，下轮再增减。',
         '只更新角色好感度与好感锁定，不修改 Rank、路线、阶级方案或档案。事件进度与摘要由故事导演直接接收，变量模型不生成事件回报。',
-        '与其他变量共用一个变量块和 JSONPatch 数组；不变字段可省略。下例数值须替换为本轮最终值，其他角色同理：',
-        '<UpdateVariable>\n<JSONPatch>\n'+JSON.stringify([{op:'replace',path:path+'/好感度',value:first.affinity},
-            {op:'replace',path:path+'/好感锁定',value:first.locked}])+'\n</JSONPatch>\n</UpdateVariable>',
+        `与其他变量共用一个变量块和 <${patchTag}> 数组（标签名与大小写以当前角色卡实际格式为准）；不变字段可省略。下例数值须替换为本轮最终值，其他角色同理：`,
+        `<UpdateVariable>\n<${patchTag}>\n`+JSON.stringify([{op:'replace',path:path+'/好感度',value:first.affinity},
+            {op:'replace',path:path+'/好感锁定',value:first.locked}])+`\n</${patchTag}>\n</UpdateVariable>`,
         '若卡片使用 _.set，在同一变量块写 _.set(\'故事导演.Coop.角色["角色名"].好感度\', 最终值) 及对应的 好感锁定；角色名使用 mvuKey，两种格式只选一种。',
         byExtra?'当前由额外变量模型更新角色数值；正文模型只负责叙事和导演事件回报。':'当前随 AI 输出，写完正文后更新角色数值。'].join('\n');
 }
@@ -202,6 +203,7 @@ export function reportContract(profiles,event,snapshot,byExtra=false) {
         return [{op:'replace',path:path+'/好感度',value:p.affinity},{op:'replace',path:path+'/好感锁定',value:!!p.lock}];
     }):[];
     const patches=mvu?[...direct,...(event?[patch]:[])]:[patch];
+    const patchTag=snapshot?.patchTag || 'JSONPatch',detected=Boolean(snapshot?.patchTag);
     const lines=['【本轮好感／Coop 变量更新契约】与故事导演其他变量一起，在本轮 <UpdateVariable> 中回报。',
         mvu?'好感度与好感锁定以 MVU 为唯一来源。只直接更新下列角色 mvuKey 对应的这两个字段，导演不会另行计分或用历史消息覆盖它们；affinity、locked 是当前 MVU 值：':
             '仅处理下列用户已经选中的角色，未选角色不得报分或建个人线；affinity 是当前已确认的好感值：',JSON.stringify(actors),
@@ -225,8 +227,8 @@ export function reportContract(profiles,event,snapshot,byExtra=false) {
         ...(mvu?(event?['只有当前事件的进度和归档仍写到 故事导演.Coop.回报，使用本轮 nonce，不包含 affinity。本轮刚报告 completion 时仍保持锁定，等后续注入确认已归档再解锁。']:[]):[
             '把本轮变化报告写到 故事导演.Coop.回报。不要直接改写角色最终好感、Rank、锁、路线或档案；程序校验后会将最终结果同步回变量。',
             '必须使用本轮 nonce，不要引用历史回报。无变化的已选角色用 delta:0，不能把未收到回报当成0分。所有范例说明文字都要换成真实原文。']),
-        '与本轮其他变量合用一个 <UpdateVariable> 和一个 <JSONPatch> 数组。JSON 数组必须在 <JSONPatch> 内，不能把裸数组直接放在 <UpdateVariable> 下。完整格式示例（合并已有变量，不重复输出变量块，不输出独立 CoopReport）：',
-        '<UpdateVariable>\n<JSONPatch>\n'+JSON.stringify(patches,null,2)+'\n</JSONPatch>\n</UpdateVariable>',
+        `与本轮其他变量合用一个 <UpdateVariable> 和一个 <${patchTag}> 数组${detected?'':'（若角色卡使用 <json_patch> 等其他标签名，严格沿用角色卡原有标签及大小写）'}。JSON 数组必须在 <${patchTag}> 内，不能把裸数组直接放在 <UpdateVariable> 下。完整格式示例（合并已有变量，不重复输出变量块，不输出独立 CoopReport）：`,
+        `<UpdateVariable>\n<${patchTag}>\n`+JSON.stringify(patches,null,2)+`\n</${patchTag}>\n</UpdateVariable>`,
         mvu?'若使用 _.set 语法，在同一 <UpdateVariable> 内直接写 _.set(\'故事导演.Coop.角色["角色名"].好感度\', 最终数值) 与对应的 好感锁定；路径中的角色名使用 mvuKey，不能另造字段。':
             '如果当前卡片使用 _.set 语法而不是 JSONPatch，在同一个 <UpdateVariable> 内写 _.set(\'故事导演.Coop.回报\', '+JSON.stringify(sample)+');，两种写法只选一种。'];
     if(event?.routeSource) lines.push('本阶 completion.choiceEvidence 应引用路线确认对应回应的准确短句：'+event.routeSource.body,

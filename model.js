@@ -1361,7 +1361,7 @@ function renderAnchorConstraint(anchor, { landedHold = false, strictHold = '' } 
   ];
 }
 
-export function renderContractSection({ banUserAction = true, mode = 'main', beat = '', landingBy = '', hasCoop = false, strengthenOutline = false, anchor = '', chapterClosing = false } = {}) {
+export function renderContractSection({ banUserAction = true, mode = 'main', beat = '', landingBy = '', hasCoop = false, hasCoopDirectorReport = false, strengthenOutline = false, anchor = '', chapterClosing = false } = {}) {
   if (mode === 'coop') return ['【当前演出为 Coop】只按 Coop 专用契约回报，主线、间章及普通支线均暂停，不写它们的落拍命令。'];
   const inInterlude = mode === 'interlude';
   const strictOutline = !inInterlude && strengthenOutline === true && Boolean(anchor);
@@ -1410,7 +1410,11 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
       '插件还没有给你这一轮的任务（还没排拍，或者本章的拍已经演完了）。',
       hasCoop ? '　· 不写主线、间章、支线或插曲的落拍回报；好感／Coop 仍按本轮变量更新契约回报。' :
         '　· **不要写任何 `故事导演.*` 回报** —— 没有要落的拍，写了只会把状态弄脏；',
-      hasCoop ? '　· 好感回报合并到回复末尾的 <UpdateVariable>，不写进故事正文，不输出独立报告标签。' :
+      hasCoop ? (hasCoopDirectorReport
+        ? (byExtra
+          ? '　· 好感数值由额外变量模型更新，讲故事的人不写 <UpdateVariable>；导演事件／场景确认由正文模型按本轮注入要求输出 <CoopReport>。'
+          : '　· 好感数值更新合并到回复末尾的 <UpdateVariable>，不写进故事正文；导演事件／场景确认按本轮注入要求输出 <CoopReport>。')
+        : '　· 好感回报合并到回复末尾的 <UpdateVariable>，不写进故事正文，不输出独立报告标签。') :
         '　· 也**不要**把 `_.set` / `<UpdateVariable>` / `<故事导演审查>` 这类东西写进正文；',
       '　· 把故事自然地演下去就行：世界照常运转，插件排好拍之后会在注入里告诉你。',
     ];
@@ -2022,7 +2026,7 @@ export function extractNsCommands(text) {
     const full_match = source.slice(start, close + 1) + ';';
     i = close + 2;
     if (!args.length || nsPathOfCommand({ args }) === null) continue;
-    out.push({ type: match[1], full_match, args, reason: '' });
+    out.push({ type: match[1], full_match, args, reason: '', index: start });
   }
   return out;
 }

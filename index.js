@@ -1920,6 +1920,7 @@ function syncMainInjection() {
         // ★ 0.35.0：把「这一轮那一拍」和「谁来写变量」一起交给契约块 ——
         //   契约是唯一到得了**额外变量模型**的通道（见 landingByExtraModel 的注释）。
         const coopContract = coop?.variableContract() || '';
+        const coopInjection = coop?.injection() || '';
         const strengthenOutline = s.strengthenOutline === true;
         const root = rootOf();
         const main = mainOf(root);
@@ -1934,6 +1935,7 @@ function syncMainInjection() {
                 beat: currentBeatLine(),
                 landingBy: landingByExtraModel() ? 'extra' : '',
                 hasCoop: !!coopContract,
+                hasCoopDirectorReport: coopInjection.includes('<CoopReport>'),
                 strengthenOutline,
                 anchor: strengthenOutline ? currentAnchor(main) : '',
                 chapterClosing,
@@ -1942,7 +1944,7 @@ function syncMainInjection() {
         const contract = [mainContract, coopContract].filter(Boolean).join('\n\n');
         setExtensionPrompt(SLOT.contract, contract, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
 
-        setExtensionPrompt(SLOT.coop, coop?.injection() || '', extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
+        setExtensionPrompt(SLOT.coop, coopInjection, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
         if (panel && !panel.hidden) renderDiagnostics(text, contract);
     } catch (error) {
         console.debug('[故事导演] 主提示词注入失败', error);

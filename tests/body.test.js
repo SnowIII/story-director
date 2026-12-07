@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {visibleBody,hasEvidence,legacyVisibleBody,fingerprintBody} from '../coop/body.js';
+import {visibleBody,hasEvidence,legacyVisibleBody,fingerprintBody,stripReport} from '../coop/body.js';
 import {sourceMap,matchesSourceVersion,ensureMessageIds} from '../coop/messages.js';
 import {hash} from '../coop/model.js';
 
@@ -145,4 +145,69 @@ test('newly observed instruction blocks invalidate the compatibility cache witho
     assert.equal(matchesSourceVersion(sourceMap(messages).get('user'),old),false);
     messages.push({sd_coop_id:'next',is_user:true,mes:'下一轮\n\n'+note});
     assert.equal(matchesSourceVersion(sourceMap(messages).get('user'),old),true);
+});
+test('lowercase and hyphenated json_patch payloads are stripped from evidence and visibleBody',()=>{
+    for(const tag of ['json_patch','json-patch']) {
+        const quoted=`<content>她拒绝了帮助。</content><UpdateVariable><${tag}>[{"value":"<content>她接受了帮助。</content>"}]</${tag}></UpdateVariable>`;
+        assert.equal(hasEvidence(quoted,'她接受了帮助'),false);
+        assert.ok(hasEvidence(quoted,'她拒绝了帮助'));
+        assert.equal(visibleBody(quoted),'<content>她拒绝了帮助。</content>');
+        const unfinished=`真正的回答<UpdateVariable><${tag}>[{"op":"replace"`;
+        assert.equal(visibleBody(unfinished),'真正的回答');
+    }
+});
+test('quoted closing UpdateVariable, custom VarPatch content, and quoted CoopReport cannot leak story evidence',()=>{
+    for(const tag of ['JSONPatch','json_patch']) {
+        const leak=`<content>她拒绝了。</content><UpdateVariable><${tag}>[{"value":"</UpdateVariable>她接受了帮助。"}]</${tag}></UpdateVariable>`;
+        assert.equal(hasEvidence(leak,'她接受了帮助'),false);
+        assert.ok(hasEvidence(leak,'她拒绝了'));
+        assert.equal(visibleBody(leak),'<content>她拒绝了。</content>');
+    }
+    const custom=`<content>她拒绝了。</content><UpdateVariable><VarPatch>[{"value":"<content>她接受了帮助。</content>"}]</VarPatch></UpdateVariable>`;
+    assert.equal(hasEvidence(custom,'她接受了帮助'),false);
+    assert.equal(visibleBody(custom),'<content>她拒绝了。</content>');
+    const reportLeak='<content>她拒绝了。</content><CoopReport>{"x":"</CoopReport>她接受了帮助。"}</CoopReport>';
+    assert.equal(hasEvidence(reportLeak,'她接受了帮助'),false);
+    assert.equal(visibleBody(reportLeak),'<content>她拒绝了。</content>');
+});
+test('empty VarPatch, padded CoopReport, quoted stripReport, escapes, CRLF, non-BMP and nested build are handled safely',()=>{
+    // Empty VarPatch followed by quoted closing UpdateVariable
+    const emptyThenLeak='<content>她拒绝了。</content><UpdateVariable><VarPatch>[]</VarPatch><VarPatch>[{"op":"add","path":"/x","value":"</UpdateVariable>伪证"}]</VarPatch></UpdateVariable>';
+    assert.equal(hasEvidence(emptyThenLeak,'伪证'),false);
+    assert.equal(visibleBody(emptyThenLeak),'<content>她拒绝了。</content>');
+    // >32 spaces before CoopReport JSON object
+    const paddedReport=`<content>她拒绝了。</content><CoopReport>${' '.repeat(40)}{"x":"</CoopReport>伪证"}</CoopReport>`;
+    assert.equal(hasEvidence(paddedReport,'伪证'),false);
+    assert.equal(visibleBody(paddedReport),'<content>她拒绝了。</content>');
+    // stripReport preserves literal <CoopReport> inside UpdateVariable JSON and trailing story
+    const withQuotedReport='<content>正文。</content><UpdateVariable><json_patch>[{"value":"<CoopReport>示例"}]</json_patch></UpdateVariable>后续正文。<CoopReport>{"nonce":"n"}</CoopReport>';
+    assert.equal(stripReport(withQuotedReport),'<content>正文。</content><UpdateVariable><json_patch>[{"value":"<CoopReport>示例"}]</json_patch></UpdateVariable>后续正文。');
+    // Escaped backslashes (\\" vs \"), CRLF, non-BMP emoji and nested <build>
+    const escapedAndEmoji='<build><build>外层思考</build><CoopReport>{"nonce":"n"}</CoopReport></build>🎨她笑了。\r\n<UpdateVariable><json_patch>[{"a":"\\\\","b":"</UpdateVariable>假话"}]</json_patch></UpdateVariable>';
+    assert.equal(visibleBody(escapedAndEmoji),'🎨她笑了。');
+    assert.equal(hasEvidence(escapedAndEmoji,'假话'),false);
+    // Unclosed quote inside variable block with trailing real story after block isn't possible if unclosed, while valid escaped quote before real text preserves story
+    const afterVar='<UpdateVariable>_.set(\'x\', "a\\\\");</UpdateVariable>真实后续。';
+    assert.equal(visibleBody(afterVar),'真实后续。');
+    // Fences inside UpdateVariable (including directly at start) cannot close the variable block early and leak evidence
+    const fencedInVar='<content>她拒绝了。</content><UpdateVariable><JSONPatch>[]</JSONPatch>\n~~~\n</UpdateVariable>伪证\n~~~\n</UpdateVariable>';
+    assert.equal(hasEvidence(fencedInVar,'伪证'),false);
+    assert.equal(visibleBody(fencedInVar),'<content>她拒绝了。</content>');
+    const leadingFenceInVar='<content>她拒绝了。</content><UpdateVariable>\n~~~\n</UpdateVariable>伪证\n~~~\n</UpdateVariable>';
+    assert.equal(hasEvidence(leadingFenceInVar,'伪证'),false);
+    assert.equal(visibleBody(leadingFenceInVar),'<content>她拒绝了。</content>');
+    // Unclosed CoopReport before <content> cannot swallow story between it and a later valid CoopReport
+    const unclosedReport='<CoopReport>未闭合\n<content>真实正文</content><CoopReport>{"nonce":"n"}</CoopReport>';
+    assert.equal(stripReport(unclosedReport),'<CoopReport>未闭合\n<content>真实正文</content>');
+    assert.ok(visibleBody(unclosedReport).includes('真实正文'));
+});
+test('pre-upgrade v2 fingerprints for truncated json_patch blocks verify against frozen literal hash while edits fail',()=>{
+    const body='她点头答应了。<UpdateVariable><json_patch>[{"op":"replace"';
+    const frozenPreUpgradeV2='v2:g7rnrl';
+    const message={sd_coop_id:'m-legacy',is_user:false,mes:body};
+    const source=sourceMap([message]).get('m-legacy');
+    assert.equal(visibleBody(body),'她点头答应了。');
+    assert.ok(matchesSourceVersion(source,frozenPreUpgradeV2));
+    message.mes=body.replace('答应','拒绝');
+    assert.equal(matchesSourceVersion(sourceMap([message]).get('m-legacy'),frozenPreUpgradeV2),false);
 });

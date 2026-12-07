@@ -582,3 +582,91 @@ test('direct affinity and lock commands reach MVU while event-owned fields remai
     assert.deepEqual(commands.map(command=>command.args[0]),['故事导演.Coop.角色["画家"].好感度','故事导演.Coop.角色["画家"].好感锁定']);
     assert.equal(data.故事导演.Coop.角色.画家.Rank,0);
 });
+test('CoopRuntime prepare adapts variableContract patch tag from live messages and card/lorebook metadata',async t=>{
+    const h=await fixture(t);
+    h.messages.push({is_user:false,mes:'她整理画笔。<UpdateVariable><json_patch>[{"op":"replace","path":"/故事导演/Coop/角色/画家/好感度","value":6}]</json_patch></UpdateVariable>'});
+    h.messages.push({is_user:true,mes:'我来帮你。'});
+    await h.runtime.prepare();
+    assert.equal(h.runtime.snapshot.patchTag,'json_patch');
+    assert.ok(h.runtime.variableContract().includes('<UpdateVariable>\n<json_patch>\n'));
+    assert.ok(!h.runtime.variableContract().includes('<JSONPatch>'));
+    // Without live message tags, falls back to lorebookTexts / card regex_scripts
+    const h2=await fixture(t);
+    h2.host.lorebookTexts=async()=>['请使用 <json_patch> 包裹补丁'];
+    h2.messages.push({is_user:true,mes:'我也来帮忙。'});
+    await h2.runtime.prepare();
+    assert.equal(h2.runtime.snapshot.patchTag,'json_patch');
+    assert.ok(h2.runtime.variableContract().includes('<UpdateVariable>\n<json_patch>\n'));
+});
+test('out-of-order prepare calls in the same chat cannot overwrite a newer user snapshot',async t=>{
+    const h=await fixture(t);
+    let releaseSlow,enteredSlow;
+    const slowGate=new Promise(resolve=>{releaseSlow=resolve;});
+    const slowStarted=new Promise(resolve=>{enteredSlow=resolve;});
+    let calls=0;
+    h.host.lorebookTexts=async()=>{
+        calls++;
+        if(calls===1) {enteredSlow();await slowGate;return ['使用 <json-patch>'];}
+        return ['使用 <json_patch>'];
+    };
+    h.messages.push({is_user:true,mes:'用户 A 的消息'});
+    const pA=h.runtime.prepare();
+    await slowStarted;
+    h.messages.push({is_user:true,mes:'用户 B 的消息'});
+    await h.runtime.prepare();
+    const userBId=h.messages.at(-1).sd_coop_id;
+    assert.equal(h.runtime.snapshot.userId,userBId);
+    assert.equal(h.runtime.snapshot.patchTag,'json_patch');
+    releaseSlow();
+    await pA;
+    assert.equal(h.runtime.snapshot.userId,userBId);
+    assert.equal(h.runtime.snapshot.patchTag,'json_patch');
+    assert.ok(h.runtime.variableContract().includes('<UpdateVariable>\n<json_patch>\n'));
+});
+test('concurrent prepare calls during answer persistence commit the answer only once',async t=>{
+    const h=await fixture(t,{initial:30});h.write(30,true);await h.runtime.generate('a');
+    await h.turn({body:'她拿出旧画册。',event:{evidence:'旧画册'}});
+    await h.turn({body:'她提出疑问，等待用户回应。',event:{evidence:'提出疑问'}});
+    assert.equal(h.runtime.event().phase,'waiting_user');
+    const beforeVersion=h.runtime.event().version;
+    const origPersist=h.host.persist, origOp=h.runtime.store.operation.bind(h.runtime.store);
+    let releasePersist,enteredPersist,queuedSecond,answerPersistCalls=0,answerOpCalls=0;
+    const persistGate=new Promise(resolve=>{releasePersist=resolve;});
+    const persistStarted=new Promise(resolve=>{enteredPersist=resolve;});
+    const secondQueued=new Promise(resolve=>{queuedSecond=resolve;});
+    h.runtime.store.operation=(kind,...rest)=>{
+        if(kind==='answer' && ++answerOpCalls===2) queuedSecond();
+        return origOp(kind,...rest);
+    };
+    h.host.persist=async document=>{
+        if(document.journal.at(-1)?.kind==='answer') {
+            answerPersistCalls++;
+            if(answerPersistCalls===1) {enteredPersist();await persistGate;}
+        }
+        return origPersist(document);
+    };
+    h.messages.push({is_user:true,mes:'我愿意帮你核对资料。'});
+    const p1=h.runtime.prepare();
+    await persistStarted;
+    const p2=h.runtime.prepare();
+    await secondQueued;
+    releasePersist();
+    await Promise.all([p1,p2]);
+    assert.equal(answerOpCalls,2);
+    assert.equal(answerPersistCalls,1);
+    assert.equal(h.runtime.event().phase,'resolution');
+    assert.equal(h.runtime.event().version,beforeVersion+1);
+    assert.equal(h.runtime.store.document.journal.filter(op=>op.kind==='answer').length,1);
+});
+test('early receiveMvu processes director CoopReport even when UpdateVariable clears MVU report',async t=>{
+    const h=await autoArchiveFixture(t);
+    h.messages.push({is_user:true,mes:'我愿意帮你核对资料。'});
+    await h.runtime.prepare();
+    const snapshot=h.runtime.snapshot;
+    const report={nonce:snapshot.nonce,event:{eventId:snapshot.event.id,characterId:'a',eventVersion:snapshot.event.version,phase:'resolution',...h.result}};
+    const vars=clone(h.messages.findLast(m=>m.variables).variables[0]);
+    h.messages.push({is_user:false,mes:'她决定核对资料，接受有限帮助。<UpdateVariable><json_patch>[{"op":"remove","path":"/故事导演/Coop/回报"}]</json_patch></UpdateVariable><CoopReport>'+JSON.stringify(report)+'</CoopReport>',variables:[vars]});
+    await h.runtime.receiveMvu(clone(vars));
+    assert.equal(h.runtime.state().profiles.a.rank,1);
+    assert.equal(h.calls(),0);
+});

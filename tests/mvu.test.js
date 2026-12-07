@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {initialState,clone} from '../coop/model.js';
-import {mergeCoopMvu,createMvuSync,bindingCapability,mvuCharacterKeys,unwrap} from '../coop/mvu.js';
+import {mergeCoopMvu,createMvuSync,bindingCapability,mvuCharacterKeys,unwrap,detectJsonPatchTag} from '../coop/mvu.js';
 
 function setup() {
     const state=initialState({a:{id:'a',name:'画家',mode:'coop',initialAffinity:7}});
@@ -196,4 +196,53 @@ test('director token writes preserve the confirmed Coop mirror even with an olde
     assert.equal(h.affinity('message'),7);assert.equal(h.affinity('chat'),7);
     assert.equal(h.tables.chat.stat_data.生命,12);
     assert.equal(h.tables.chat.stat_data.故事导演.主线.当前拍,3);
+});
+test('detectJsonPatchTag detects live inner tags and falls back through card, lorebook and regex metadata',()=>{
+    const msg=(tag,payload='[{"op":"replace","path":"/a","value":1}]')=>({is_user:false,mes:`正文<UpdateVariable><Analysis>思考</Analysis><${tag}>${payload}</${tag}></UpdateVariable>`});
+    assert.equal(detectJsonPatchTag(null,[msg('json_patch')]),'json_patch');
+    assert.equal(detectJsonPatchTag(null,[msg('json-patch')]),'json-patch');
+    assert.equal(detectJsonPatchTag(null,[msg('VarPatch')]),'VarPatch');
+    assert.equal(detectJsonPatchTag(null,[msg('json_patch','[]')]),'json_patch');
+    // Ignores tags mentioned inside <build> or <content>
+    assert.equal(detectJsonPatchTag(null,[{is_user:false,mes:'<build><UpdateVariable><json_patch>[{"op":"replace","path":"/a","value":1}]</json_patch></UpdateVariable></build><content><UpdateVariable><json_patch>[{"op":"replace","path":"/a","value":1}]</json_patch></UpdateVariable></content>'}],[],'JSONPatch'),'JSONPatch');
+    // Fallback to regex_scripts with escaped closing slash
+    const ctxRegex={characterId:0,characters:[{data:{extensions:{regex_scripts:[{findRegex:'<json_patch>([\\s\\S]*?)<\\/json_patch>'}]}}}]};
+    assert.equal(detectJsonPatchTag(ctxRegex,[]),'json_patch');
+    // Prompt/lorebook exact casing takes precedence over lowercase regex_scripts
+    const ctxMixed={characterId:0,characters:[{data:{first_mes:'<UpdateVariable><Json_Patch>[]</Json_Patch></UpdateVariable>',
+        extensions:{regex_scripts:[{findRegex:'<json_patch>[\\s\\S]*?<\\/json_patch>'}]}}}]};
+    assert.equal(detectJsonPatchTag(ctxMixed,[]),'Json_Patch');
+    // Embedded character_book and external lorebookTexts
+    const ctxBook={characterId:0,characters:[{data:{character_book:{entries:{0:{content:'输出格式：<json-patch>[]</json-patch>',disable:false}}}}}]} ;
+    assert.equal(detectJsonPatchTag(ctxBook,[]),'json-patch');
+    assert.equal(detectJsonPatchTag({characterId:0,characters:[{data:{extensions:{regex_scripts:[{findRegex:'<json_patch>'}]}}}] },[],['使用 <JSON_Patch> 输出']),'JSON_Patch');
+    // Card text fields and default fallback
+    const ctxDesc={characterId:0,characters:[{data:{post_history_instructions:'使用 <json_patch> 块'}}]};
+    assert.equal(detectJsonPatchTag(ctxDesc,[]),'json_patch');
+    assert.equal(detectJsonPatchTag({},[],[]),'JSONPatch');
+    assert.equal(detectJsonPatchTag({},[],[],null),null);
+    // Rejects malformed JSON or invalid patch objects and prefix-matching tag names (including colon/bang)
+    assert.equal(detectJsonPatchTag({characterId:0,characters:[{data:{first_mes:'<json_patch-extra><json_patch:example><json_patch!>'}}]},[
+        msg('example','[{"op":"add"}]'),
+        msg('Example','[{"op":"replace","path":"/x"}]'),
+        msg('ExampleMove','[{"op":"move","path":"/x"}]'),
+        msg('ExampleTest','[{"op":"test","path":"/x","value":1}]'),
+    ]),'JSONPatch');
+    // Accepts valid move-only and copy-only patch arrays
+    assert.equal(detectJsonPatchTag(null,[msg('json_patch','[{"op":"move","from":"/a","path":"/b"}]')]),'json_patch');
+    assert.equal(detectJsonPatchTag(null,[msg('json-patch','[{"op":"copy","from":"/a","path":"/b"}]')]),'json-patch');
+    // Ignores disabled regex scripts and prioritizes Tier 1 open tag over Tier 2 paired regex tag
+    const ctxDisabled={characterId:0,characters:[{data:{first_mes:'使用 <Json_Patch>',extensions:{regex_scripts:[
+        {disabled:true,findRegex:'<json-patch>[\\s\\S]*?<\\/json-patch>'},
+        {disabled:false,findRegex:'<json_patch>[\\s\\S]*?<\\/json_patch>'}]}}}]};
+    assert.equal(detectJsonPatchTag(ctxDisabled,[]),'Json_Patch');
+    const ctxDisabledOnly={characterId:0,characters:[{data:{extensions:{regex_scripts:[
+        {disabled:true,findRegex:'<json_patch>[\\s\\S]*?<\\/json_patch>'}]}}}]};
+    assert.equal(detectJsonPatchTag(ctxDisabledOnly,[]),'JSONPatch');
+    // Handles thousands of unclosed <json_patch> openings (with and without '>') in linear time
+    const manyOpen='<json_patch>'.repeat(5000);
+    assert.equal(detectJsonPatchTag({characterId:0,characters:[{data:{description:manyOpen}}]},[]),'json_patch');
+    const t0=Date.now();
+    assert.equal(detectJsonPatchTag({characterId:0,characters:[{data:{description:'<json_patch '.repeat(5000)}}]},[]),'JSONPatch');
+    assert.ok(Date.now()-t0<500);
 });
