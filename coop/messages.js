@@ -1,5 +1,5 @@
 import {hash,object} from './model.js';
-import {visibleBody,fingerprintBody,legacyBodyVariants,updateVariableBlocks,directorReportBlocks,instructionBlocks,instructionSourceVariants} from './body.js';
+import {visibleBody,fingerprintBody,legacyBodyVariants,updateVariableBlocks,directorReportBlocks,instructionBlocks,instructionSourceVariants,innerTagBlocks} from './body.js';
 import {extractNsCommands,parseCommandLiteral} from '../model.js';
 export {visibleBody,stripReport} from './body.js';
 export const REPORT_TAG='CoopReport';
@@ -26,6 +26,7 @@ export function sourceMap(messages,{legacyStatus=false}={}) {
             const variants=message.is_user?instructionSourceVariants(message.mes,blocks):[message.mes];
             cached={raw:message.mes,salt,instructions,body,version,versions:[...new Set([
                 'v2:'+hash(fingerprintBody(message.mes,{keepImagePlaceholders:true,keepStatusPlaceholders:legacyStatus})+salt),
+                ...(/<UpdateVariable\b/i.test(String(message.mes || ''))?['v2:'+hash(fingerprintBody(message.mes,{...options,legacyPatchStart:true})+salt)]:[]),
                 // 旧版曾把状态栏占位符计入指纹；只重建已知显示标记，不信任缓存声称的旧哈希。
                 ...(legacyStatus?[]:[message.mes,String(message.mes || '')+'\n<StatusPlaceHolderImpl/>'].flatMap(value=>[false,true].map(keepImagePlaceholders=>
                     'v2:'+hash(fingerprintBody(value,{...options,keepImagePlaceholders:keepImagePlaceholders || options.keepImagePlaceholders,keepStatusPlaceholders:true})+salt)))),
@@ -62,6 +63,40 @@ export function modelJson(value) {
     if(body.startsWith(fence)) body=body.slice(body.indexOf('\n')+1).replace(new RegExp(fence+'\\s*$'),'').trim();
     return safeJson(body);
 }
+export function inspectVariableReports(body) {
+    let variableReport=null, sawVariableReport=false;
+    for(const block of updateVariableBlocks(body)) {
+        const {blocks,commandText}=innerTagBlocks(block);
+        const ops=[];
+        for(const {content,index} of blocks) {
+            const trimmed=content.trim();
+            if(!trimmed.startsWith('[')) continue;
+            try {
+                const patches=safeJson(trimmed);
+                if(!Array.isArray(patches) || patches.length>128) continue;
+                patches.forEach((patch,sub)=>{
+                    if(!object(patch) || !/^\/(?:stat_data\/)?故事导演\/Coop\/回报$/.test(patch.path)) return;
+                    if(patch.op==='add' || patch.op==='replace') {sawVariableReport=true;ops.push({index,sub,value:object(patch.value)?patch.value:null});}
+                    else if(patch.op==='remove') {sawVariableReport=true;ops.push({index,sub,value:null});}
+                });
+            } catch { /* Malformed or unsafe model JSON is never executed. */ }
+        }
+        for(const command of extractNsCommands(commandText)) {
+            if(!command.args.length) continue;
+            const path=parseCommandLiteral(command.args[0]);
+            if(!/^(?:stat_data\.)?故事导演\.Coop\.回报$/.test(String(path))) continue;
+            if(command.type==='set' && command.args.length>=2) {
+                try {const value=safeJson(command.args.at(-1));sawVariableReport=true;ops.push({index:command.index ?? 0,sub:0,value:object(value)?value:null});} catch { /* Only strict JSON report objects are accepted. */ }
+            } else if(['remove','delete','unset'].includes(command.type)) {
+                sawVariableReport=true;
+                ops.push({index:command.index ?? 0,sub:0,value:null});
+            }
+        }
+        ops.sort((a,b)=>(a.index-b.index) || (a.sub-b.sub));
+        for(const op of ops) variableReport=op.value;
+    }
+    return {reports:variableReport?[variableReport]:[],cleared:sawVariableReport && !variableReport,saw:sawVariableReport};
+}
 export function parseReports(body,{directorOnly=false}={}) {
     const reports=[];
     const add=value=>{if(object(value) && !reports.some(report=>JSON.stringify(report)===JSON.stringify(value))) reports.push(value);};
@@ -69,28 +104,12 @@ export function parseReports(body,{directorOnly=false}={}) {
         for(const block of directorReportBlocks(body)) try {add(safeJson(block.trim()));} catch { /* Only complete data reports outside narrative and analysis are accepted. */ }
         return reports;
     }
-    let variableReport=null;
-    for(const block of updateVariableBlocks(body)) {
-        for(const match of block.matchAll(/<JSONPatch\b[^>]*>([\s\S]*?)<\/JSONPatch\s*>/gi)) {
-            try {
-                const patches=safeJson(match[1].trim());
-                if(!Array.isArray(patches) || patches.length>128) continue;
-                for(const patch of patches) if(object(patch) && ['add','replace'].includes(patch.op) &&
-                    /^\/(?:stat_data\/)?故事导演\/Coop\/回报$/.test(patch.path) && object(patch.value)) variableReport=patch.value;
-            } catch { /* Malformed or unsafe model JSON is never executed. */ }
-        }
-        for(const command of extractNsCommands(block)) {
-            if(command.type!=='set' || command.args.length<2) continue;
-            const path=parseCommandLiteral(command.args[0]);
-            if(!/^(?:stat_data\.)?故事导演\.Coop\.回报$/.test(String(path))) continue;
-            try {const value=safeJson(command.args.at(-1));if(object(value)) variableReport=value;} catch { /* Only strict JSON report objects are accepted. */ }
-        }
-    }
-    // This is one MVU variable: repeated assignments have last-write semantics.
-    if(variableReport) return [variableReport];
+    const inspected=inspectVariableReports(body);
+    if(inspected.reports.length) return inspected.reports;
+    if(inspected.cleared) return [];
     // Existing archives and in-flight replies may still contain the old transport.
-    for(const match of String(body || '').matchAll(/<CoopReport\b[^>]*>([\s\S]*?)<\/CoopReport>/gi)) {
-        try {add(safeJson(match[1].trim()));} catch { /* Never execute model output. */ }
+    for(const block of directorReportBlocks(body)) {
+        try {add(safeJson(block.trim()));} catch { /* Never execute model output. */ }
     }
     return reports;
 }

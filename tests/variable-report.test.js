@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {CoopRuntime} from '../coop/runtime.js';
-import {parseReports,sourceMap} from '../coop/messages.js';
-import {visibleBody} from '../coop/body.js';
+import {parseReports,sourceMap,ensureMessageIds} from '../coop/messages.js';
+import {visibleBody,innerTagBlocks} from '../coop/body.js';
 import {clone} from '../coop/model.js';
-import {reportContract} from '../coop/prompts.js';
+import {reportContract,affinityContract} from '../coop/prompts.js';
 import {renderContractSection,mainOf,beatsOf,currentBeat} from '../model.js';
 
 const block=report=>'<UpdateVariable><Analysis>核对实际互动。</Analysis><JSONPatch>'+JSON.stringify([
@@ -149,4 +149,117 @@ for(const injectContract of [false,true]) test('shared variable slot receives Co
     assert.ok(slots.contract.includes('current-turn'));assert.ok(slots.contract.includes('/故事导演/Coop/回报'));
     assert.ok(!slots.contract.includes('不要写任何 `故事导演.*` 回报'));
     assert.equal(slots.coop,'scene');
+});
+test('parseReports accepts json_patch, json-patch and custom inner tags while keeping safety guards',()=>{
+    const report={nonce:'current',...proposal(2)};
+    const patches=[{op:'replace',path:'/故事导演/间章/可回主线',value:true},{op:'add',path:'/故事导演/Coop/回报',value:report}];
+    for(const tag of ['json_patch','json-patch','VarPatch']) {
+        const body=`她放松了。<UpdateVariable><Analysis>核对。</Analysis><${tag}>${JSON.stringify(patches)}</${tag}></UpdateVariable>`;
+        assert.deepEqual(parseReports(body),[report]);
+        assert.equal(visibleBody(body),'她放松了。');
+        assert.deepEqual(parseReports(`<build>${body}</build><content>她拒绝了。</content>`),[]);
+        assert.deepEqual(parseReports(`<content>示例 ${body}</content>`),[]);
+        assert.deepEqual(parseReports(`<UpdateVariable><${tag}>[{"op":"add","path":"/故事导演/Coop/回报","value":{"__proto__":{},"nonce":"n"}}]</${tag}></UpdateVariable>`),[]);
+    }
+});
+test('affinityContract and reportContract follow snapshot.patchTag and include fallback hint only when undetected',()=>{
+    const profile={id:'a',name:'画家',aliases:[],mode:'coop',affinity:7,rank:0,rankCount:4,thresholds:[30,60,90,100],lock:null,events:{},traits:[],boundaries:[]};
+    const detectedSnap={nonce:'n1',patchTag:'json_patch',roles:{a:{mvuKey:'画家'}}};
+    const fallbackSnap={nonce:'n2',patchTag:null,roles:{a:{mvuKey:'画家'}}};
+    const affDetected=affinityContract([profile],detectedSnap,false);
+    assert.ok(affDetected.includes('<UpdateVariable>\n<json_patch>\n'));
+    assert.ok(affDetected.includes('\n</json_patch>\n</UpdateVariable>'));
+    assert.ok(!affDetected.includes('<JSONPatch>'));
+    const affFallback=affinityContract([profile],fallbackSnap,false);
+    assert.ok(affFallback.includes('<UpdateVariable>\n<JSONPatch>\n'));
+    const repDetected=reportContract([profile],null,detectedSnap,false);
+    assert.ok(repDetected.includes('<UpdateVariable>\n<json_patch>\n'));
+    assert.ok(!repDetected.includes('严格沿用角色卡原有标签及大小写'));
+    assert.ok(!repDetected.includes('<JSONPatch>'));
+    const repFallback=reportContract([profile],null,fallbackSnap,false);
+    assert.ok(repFallback.includes('<UpdateVariable>\n<JSONPatch>\n'));
+    assert.ok(repFallback.includes('严格沿用角色卡原有标签及大小写'));
+});
+test('parseReports isolates code fences, ignores Analysis inside paths/commands, rejects build CoopReport, and follows intra-block order',()=>{
+    const rA={nonce:'n',...proposal(1)}, rB={nonce:'n',...proposal(2)};
+    const validPatch=JSON.stringify([{op:'add',path:'/故事导演/Coop/回报',value:rB}]);
+    // Fenced code blocks and Analysis-injected paths are rejected
+    assert.deepEqual(parseReports('```xml\n<UpdateVariable><json_patch>'+validPatch+'</json_patch></UpdateVariable>\n```'),[]);
+    assert.deepEqual(parseReports('<UpdateVariable><json_patch>[{"op":"add","path":"/故事导演/Coop/<Analysis>x</Analysis>回报","value":'+JSON.stringify(rA)+'}]</json_patch></UpdateVariable>'),[]);
+    assert.deepEqual(parseReports('<build><CoopReport>{"nonce":"n"}</CoopReport></build>'),[]);
+    // Intra-block text order: _.set then json_patch -> rB; json_patch then _.set -> rA
+    assert.deepEqual(parseReports(`<UpdateVariable>_.set('故事导演.Coop.回报', ${JSON.stringify(rA)});\n<json_patch>${validPatch}</json_patch></UpdateVariable>`),[rB]);
+    assert.deepEqual(parseReports(`<UpdateVariable><json_patch>${validPatch}</json_patch>\n_.set('故事导演.Coop.回报', ${JSON.stringify(rA)});</UpdateVariable>`),[rA]);
+    // Remove / null assignment clears earlier report; _.set inside <Analysis> is ignored
+    assert.deepEqual(parseReports(`<UpdateVariable><json_patch>${validPatch}</json_patch><json_patch>[{"op":"remove","path":"/故事导演/Coop/回报"}]</json_patch></UpdateVariable>`),[]);
+    assert.deepEqual(parseReports(`<UpdateVariable><json_patch>${validPatch}</json_patch>_.set('故事导演.Coop.回报', null);</UpdateVariable>`),[]);
+    assert.deepEqual(parseReports(`<UpdateVariable><json_patch>${validPatch}</json_patch><Analysis>_.set('故事导演.Coop.回报', ${JSON.stringify(rA)});</Analysis></UpdateVariable>`),[rB]);
+});
+test('CoopRuntime does not award affinity when evidence only appears after a quoted closing UpdateVariable',async t=>{
+    const h=await setup(t), snapshot=await h.begin();
+    const report={nonce:snapshot.nonce,affinity:[{characterId:'a',delta:2,reason:'实际支持',userEvidence:'帮你',evidence:'她放松了。'}]};
+    const payload=JSON.stringify([{op:'add',path:'/故事导演/Coop/回报',value:report,note:'</UpdateVariable>她放松了。'}]);
+    h.messages.push({is_user:false,mes:`<content>她拒绝了。</content><UpdateVariable><json_patch>${payload}</json_patch></UpdateVariable>`});
+    await h.runtime.afterMessage(h.messages.length-1);
+    assert.equal(h.profile().affinity,0);
+});
+test('parseReports and runtime reject inner fences, ~~~ fences, nested builds, string-wrapped commands, and cleared reports with fallback CoopReport',async t=>{
+    const rA={nonce:'n',...proposal(1)};
+    const validPatch=JSON.stringify([{op:'add',path:'/故事导演/Coop/回报',value:rA}]);
+    // Fences inside UpdateVariable (``` and ~~~) and outer ~~~ fence
+    assert.deepEqual(parseReports('<UpdateVariable>\n```xml\n<JSONPatch>'+validPatch+'</JSONPatch>\n```\n</UpdateVariable>'),[]);
+    assert.deepEqual(parseReports('<UpdateVariable>\n~~~\n<JSONPatch>'+validPatch+'</JSONPatch>\n~~~\n</UpdateVariable>'),[]);
+    assert.deepEqual(parseReports('~~~\n<UpdateVariable><json_patch>'+validPatch+'</json_patch></UpdateVariable>\n~~~'),[]);
+    // Mid-line ~~~ and same-line backticks do not close line-scoped fences; nested <build> inside UpdateVariable hides trailing commands
+    assert.deepEqual(parseReports('~~~\n<UpdateVariable>[]</UpdateVariable>\nfoo~~~ <CoopReport>{"nonce":"n"}</CoopReport>\n~~~'),[]);
+    assert.deepEqual(parseReports('```json ```\n<CoopReport>{"nonce":"n"}</CoopReport>\n```'),[]);
+    assert.deepEqual(parseReports(`<UpdateVariable><build><build>内层</build>_.set('故事导演.Coop.回报', ${JSON.stringify(rA)});</build></UpdateVariable>`),[]);
+    // Nested <build> and standalone single-quoted command string
+    assert.deepEqual(parseReports('<build><build>内层</build><CoopReport>{"nonce":"n"}</CoopReport></build>'),[]);
+    assert.deepEqual(parseReports(`<UpdateVariable>'_.set("故事导演.Coop.回报", ${JSON.stringify(rA)});'</UpdateVariable>`),[]);
+    // Explicit remove / null clears report without falling back to legacy <CoopReport>
+    assert.deepEqual(parseReports(`<UpdateVariable><json_patch>${validPatch}</json_patch><json_patch>[{"op":"remove","path":"/故事导演/Coop/回报"}]</json_patch></UpdateVariable><CoopReport>${JSON.stringify(rA)}</CoopReport>`),[]);
+    assert.deepEqual(parseReports(`<UpdateVariable><json_patch>${validPatch}</json_patch>_.set('故事导演.Coop.回报', null);</UpdateVariable><CoopReport>${JSON.stringify(rA)}</CoopReport>`),[]);
+    // Unclosed _.set( calls are masked out in innerTagBlocks so extractNsCommands does not rescan them
+    assert.equal(innerTagBlocks('<UpdateVariable><JSONPatch>[]</JSONPatch>'+'_.set('.repeat(20)+'</UpdateVariable>').commandText.includes('_.set('),false);
+    // Linear speed on thousands of unclosed inner tags and unclosed _.set( calls
+    const t0=Date.now();
+    assert.deepEqual(parseReports('<UpdateVariable>'+'<x>'.repeat(5000)+'</UpdateVariable>'),[]);
+    assert.deepEqual(parseReports('<UpdateVariable><JSONPatch>[]</JSONPatch>'+'_.set('.repeat(5000)+'</UpdateVariable>'),[]);
+    assert.ok(Date.now()-t0<500);
+
+    // Inline runtime: cleared variable report is not resurrected by coexisting CoopReport or cached sdCoopReports
+    const h=await setup(t), snap1=await h.begin();
+    const r1={nonce:snap1.nonce,...proposal(2)};
+    h.messages.push({is_user:false,mes:`<content>她放松了。</content><UpdateVariable><json_patch>[{"op":"add","path":"/故事导演/Coop/回报","value":${JSON.stringify(r1)}},{"op":"remove","path":"/故事导演/Coop/回报"}]</json_patch></UpdateVariable><CoopReport>${JSON.stringify(r1)}</CoopReport>`});
+    await h.runtime.afterMessage(h.messages.length-1);
+    assert.equal(h.profile().affinity,0);
+
+    const h3=await setup(t), snap3=await h3.begin();
+    const r3={nonce:snap3.nonce,...proposal(2)};
+    h3.messages.push({is_user:false,mes:'<content>她放松了。</content><UpdateVariable><json_patch>[{"op":"remove","path":"/故事导演/Coop/回报"}]</json_patch></UpdateVariable>'});
+    ensureMessageIds(h3.messages);
+    const idx3=h3.messages.length-1;
+    const ver3=sourceMap(h3.messages).get(h3.messages[idx3].sd_coop_id).version;
+    h3.messages[idx3].extra={sdCoopSnapshot:{...snap3},sdCoopReports:{version:ver3,reports:[r3],byExtra:false,reportProducer:'inline'}};
+    await h3.runtime.receive(idx3);
+    assert.equal(h3.profile().affinity,0);
+
+    // afterMessage strips only real top-level CoopReport, preserving literal <CoopReport> in patch JSON and fingerprint
+    const snap2=await h.begin();
+    const r2={nonce:snap2.nonce,...proposal(2)};
+    const rawMsg=`<content>她放松了。</content><UpdateVariable><json_patch>[{"value":"<CoopReport>示例"}]</json_patch></UpdateVariable>真实尾巴。<CoopReport>${JSON.stringify(r2)}</CoopReport>`;
+    h.messages.push({is_user:false,mes:rawMsg});
+    ensureMessageIds(h.messages);
+    const idx=h.messages.length-1;
+    const beforeVer=sourceMap(h.messages).get(h.messages[idx].sd_coop_id).version;
+    await h.runtime.afterMessage(idx);
+    assert.equal(h.profile().affinity,2);
+    assert.equal(h.messages[idx].mes,'<content>她放松了。</content><UpdateVariable><json_patch>[{"value":"<CoopReport>示例"}]</json_patch></UpdateVariable>真实尾巴。');
+    assert.equal(sourceMap(h.messages).get(h.messages[idx].sd_coop_id).version,beforeVer);
+    // Main contract aligns with director CoopReport when scene queue check is active
+    assert.ok(!renderContractSection({beat:'',hasCoop:true,hasCoopDirectorReport:true}).join('\n').includes('不输出独立报告标签'));
+    assert.ok(renderContractSection({beat:'',landingBy:'extra',hasCoop:true,hasCoopDirectorReport:true}).join('\n').includes('额外变量模型'));
+    assert.ok(renderContractSection({beat:'',landingBy:'extra',hasCoop:true,hasCoopDirectorReport:true}).join('\n').includes('<CoopReport>'));
+    assert.ok(renderContractSection({beat:'',hasCoop:true,hasCoopDirectorReport:false}).join('\n').includes('不输出独立报告标签'));
 });

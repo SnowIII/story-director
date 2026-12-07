@@ -4,9 +4,9 @@ import {configureRoster,removeRoster,candidates} from './roster.js';
 import {appendOperation,project,readDocument} from './timeline.js';
 import {validateAffinityProposal} from './affinity.js';
 import {continuity,publicMemory} from './history.js';
-import {ensureMessageIds,sourceMap,sourceForId,ref,references,parseReports,stripReport,uuid,modelJson,matchesSourceVersion,matchesUserVersion} from './messages.js';
+import {ensureMessageIds,sourceMap,sourceForId,ref,references,parseReports,inspectVariableReports,stripReport,uuid,modelJson,matchesSourceVersion,matchesUserVersion} from './messages.js';
 import {designMessages,renderScene,reportContract,affinityContract,directorReportContract,sceneQueueContract,archiveSystemPrompt} from './prompts.js';
-import {extraModel,readMvuReport,createMvuSync,readMvuAffinity,mvuCharacterKeys} from './mvu.js';
+import {extraModel,readMvuReport,createMvuSync,readMvuAffinity,mvuCharacterKeys,detectJsonPatchTag} from './mvu.js';
 import {affinityActivity} from './activity.js';
 import {hasEvidence} from './body.js';
 
@@ -16,6 +16,7 @@ export class CoopRuntime {
         this.job=null;this.notices=[];this.currentNotice=null;this.reportedErrors=new WeakSet();this.archiveCheckTask=null;
         this.listeners=new Set();this.scene=false;this.lease=null;
         this.disposed=false;this.queue=Promise.resolve();this.lastAutoFailure=0;this.pendingMvuReports=new Map();
+        this.prepareSeq=0;
         this.affinityOutcomes=new Map();this.pendingCharacters=[];
         this.retryAttempts=new Set();
         this.usesMvuAffinity=host.affinityAuthority==='mvu';this.mvuLive=null;
@@ -94,6 +95,7 @@ export class CoopRuntime {
         this.loading=task;return task;
     }
     async loadNow() {
+        this.prepareSeq++;
         this.abort();
         this.snapshot=null;this.snapshots.clear();this.pendingMvuReports.clear();this.affinityOutcomes.clear();this.pendingCharacters=[];this.retryAttempts.clear();
         this.channel?.close();this.channel=null;
@@ -387,8 +389,8 @@ export class CoopRuntime {
     }
     async prepare() {
         if(!this.store.document || this.store.scope!==this.host.scope() || this.store.readonly) return;
-        const generation=this.store.generation,scope=this.store.scope;
-        const sameChat=()=>generation===this.store.generation && scope===this.store.scope && scope===this.host.scope() && !this.store.readonly && !this.disposed;
+        const generation=this.store.generation,scope=this.store.scope,seq=++this.prepareSeq;
+        const sameChat=()=>seq===this.prepareSeq && generation===this.store.generation && scope===this.store.scope && scope===this.host.scope() && !this.store.readonly && !this.disposed;
         try {await this.host.refreshPrompts?.();await this.ensureCurrentCharacters();} catch(error) {this.notice(error);}
         if(!sameChat()) return;
         ensureMessageIds(this.host.messages());
@@ -398,14 +400,28 @@ export class CoopRuntime {
         const e=this.event();
         if(e && ['waiting_user','waiting_route','resolution'].includes(e.phase) &&
             user.index>e.questionSource.index && (e.answerSource?.id!==user.id || e.answerSource?.version!==user.version)) {
-            await this.store.operation('answer',e.characterId,{eventId:e.id,source:user},[ref(user),ref(e.questionSource)]);
+            try {
+                await this.store.operation('answer',e.characterId,{eventId:e.id,source:user},[ref(user),ref(e.questionSource)],
+                    'answer:'+e.id+':'+user.id+':'+user.version);
+            } catch(error) {if(error.code!=='ALREADY_COMMITTED') throw error;}
         }
         if(!sameChat()) return;
         const roster=Object.values(this.state().profiles);
         const profiles=roster.filter(p=>p.mode!=='off' && (this.host.available(p,roster) || p.id===this.event()?.characterId));
         const byExtra=extraModel(this.host.context());
+        const ctx=this.host.context(),messages=this.host.messages();
+        let patchTag=detectJsonPatchTag(null,messages,[],null);
+        if(!patchTag) {
+            let lorebookTexts=[];
+            if(typeof this.host.lorebookTexts==='function') {
+                try {lorebookTexts=await this.host.lorebookTexts();} catch {}
+                if(!sameChat()) return;
+            }
+            patchTag=detectJsonPatchTag(ctx,[],lorebookTexts,null);
+        }
         const snapshot={nonce:'turn-'+uuid(),scope:this.store.scope,userId:user.id,userVersion:user.version,
-            byExtra,reportProducer:byExtra?'external':'inline',reportChannel:'mvu',completionPolicy:'scene-closed-v1',roles:{},event:null};
+            byExtra,reportProducer:byExtra?'external':'inline',reportChannel:'mvu',completionPolicy:'scene-closed-v1',
+            patchTag:patchTag || null,roles:{},event:null};
         if(this.usesMvuAffinity) Object.assign(snapshot,{affinityAuthority:'mvu',reportProducer:'director',reportChannel:'director'});
         const mvuKeys=this.usesMvuAffinity?mvuCharacterKeys(this.state()):null;
         profiles.forEach(p=>{snapshot.roles[p.id]={policyRevision:p.policyRevision,locked:!!p.lock,
@@ -414,6 +430,8 @@ export class CoopRuntime {
         if(current) snapshot.event={id:current.id,characterId:current.characterId,version:current.version,phase:current.phase};
         snapshot.sceneCheckRequired=this.store.document.settings.autoStart!==false && !current && !unfinishedEvent(this.state()) && roster.some(p=>p.history.length) && profiles.some(p=>
             eventGate(p,this.usesMvuAffinity));
+        const latestUser=[...this.store.sources().values()].filter(s=>s.isUser).at(-1);
+        if(!sameChat() || latestUser?.id!==user.id || latestUser?.version!==user.version) return;
         this.snapshot=snapshot;this.snapshots.set(snapshot.nonce,snapshot);
         while(this.snapshots.size>80) this.snapshots.delete(this.snapshots.keys().next().value);
         this.changed();
@@ -459,9 +477,13 @@ export class CoopRuntime {
         const source=sourceForId(this.host.messages(),messageIndex);
         if(!source?.userId) return;
         const direct=parseReports(message.mes,{directorOnly:true});
-        const reports=external?[external]:direct.length?direct:parseReports(message.mes);
+        const varInfo=external?{reports:[],cleared:false,saw:false}:inspectVariableReports(message.mes);
+        const inline=external?[]:varInfo.reports.length?varInfo.reports:varInfo.cleared?[]:direct;
+        const hasSame=(list,item)=>list.some(entry=>entry===item || JSON.stringify(entry)===JSON.stringify(item));
+        const reports=external?[external]:[...direct,...inline.filter(r=>!hasSame(direct,r))];
         const saved=message.extra?.sdCoopReports;
-        const parsed=reports.length?reports:(matchesSourceVersion(source,saved?.version)?saved.reports:[]);
+        const suppressSaved=varInfo.cleared && saved?.reportProducer!=='director' && !saved?.byExtra;
+        const parsed=reports.length?reports:(!suppressSaved && matchesSourceVersion(source,saved?.version)?saved.reports:[]);
         const viaExternal=!!external || !reports.length && !!saved?.byExtra,accepted=[];
         let rendered=false;
         for(const report of parsed) {
@@ -472,7 +494,8 @@ export class CoopRuntime {
                 continue;
             }
             const producer=snapshot.reportProducer || (snapshot.byExtra?'external':'inline');
-            if(producer==='director' && (viaExternal || reports.length && !direct.includes(report))) continue;
+            if(producer==='director' && (viaExternal || reports.length && !hasSame(direct,report))) continue;
+            if(producer==='inline' && !viaExternal && reports.length && !hasSame(inline,report)) continue;
             if(producer==='external' && !viaExternal) continue;
             if(!snapshot.reportProducer && snapshot.reportChannel!=='mvu' && viaExternal!==!!snapshot.byExtra) continue;
             snapshot.messageId=source.id;snapshot.messageVersion=source.version;
@@ -550,7 +573,7 @@ export class CoopRuntime {
     }
     async receiveMvuReport(variables) {
         const latest=this.host.messages().length-1, message=this.host.messages()[latest];
-        if(message && !message.is_user && !message.is_system && parseReports(message.mes).length) await this.receive(latest);
+        if(message && !message.is_user && !message.is_system && (parseReports(message.mes,{directorOnly:true}).length || parseReports(message.mes).length)) await this.receive(latest);
         const report=readMvuReport(variables);
         if(!report) return;
         const snapshot=this.snapshots.get(report.nonce);

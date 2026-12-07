@@ -117,3 +117,42 @@ test('a backed-off legacy generation does not acquire the shared gate',async()=>
     assert.equal(await vm.runInContext('generateThread()',ctx),false);
     assert.equal(vm.runInContext('storyGenerating',ctx),false);
 });
+test('createHost lorebookTexts enumerates primary, additional, chat and global books and falls back when helper returns empty or throws',async t=>{
+    const ctx={...context(),chatMetadata:{world_info:'聊天书'},world_info:{globalSelect:['全局书'],'全局书':{entries:[{content:'全局条目',disable:false}]}}};
+    ctx.characters[0].data={extensions:{world:'主书'}};
+    ctx.loadWorldInfo=async name=>name==='主书'?{entries:[{content:'主书原生回退'}]}:name==='附加书'?{entries:[{content:'附加条目'},{content:'禁用条目',disable:true}]}:null;
+    const helper={
+        getCharWorldbookNames:()=>({primary:'主书',additional:['附加书','故事导演']}),
+        getGlobalWorldbookNames:()=>['全局书','故事导演'],
+        getWorldbook:async name=>{
+            if(name==='主书') return []; // empty -> fall back to loadWorldInfo
+            if(name==='附加书') throw new Error('helper error'); // throws -> fall back to loadWorldInfo
+            if(name==='聊天书') return [{content:'聊天条目',enabled:true},{content:'禁用2',enabled:false}];
+            return [];
+        }
+    };
+    install(t,ctx,async()=>({ok:true,json:async()=>({})}));
+    globalThis.window.TavernHelper=helper;
+    const texts=await createHost().lorebookTexts();
+    assert.deepEqual(texts,['主书原生回退','附加条目','聊天条目','全局条目']);
+});
+test('createHost lorebookTexts does not fall back on all-disabled helper book and reads native charLore without TavernHelper',async t=>{
+    let loadCalled=false;
+    const ctx={...context(),world_info:{charLore:[{name:'中文角色.png',extraBooks:['原生附加书']}]}};
+    ctx.characters[0].data={extensions:{world:'主书'}};
+    ctx.loadWorldInfo=async name=>{
+        if(name==='主书') loadCalled=true;
+        return name==='原生附加书'?{entries:{0:{content:'原生附加条目',disable:false}}}:null;
+    };
+    install(t,ctx,async()=>({ok:true,json:async()=>({})}));
+    globalThis.window.TavernHelper={
+        getCharWorldbookNames:()=>({primary:'主书',additional:[]}),
+        getWorldbook:async name=>name==='主书'?[{content:'已禁用主条目',enabled:false}]:[],
+    };
+    assert.deepEqual(await createHost().lorebookTexts(),['原生附加条目']);
+    assert.equal(loadCalled,false);
+    // Without TavernHelper, native charLore still loads additional book
+    delete globalThis.window.TavernHelper;
+    ctx.loadWorldInfo=async name=>name==='原生附加书'?{entries:{0:{content:'无Helper附加条目'}}}:null;
+    assert.deepEqual(await createHost().lorebookTexts(),['无Helper附加条目']);
+});

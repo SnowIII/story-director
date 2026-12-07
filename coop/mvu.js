@@ -1,4 +1,6 @@
 import {object,clone,fail,rankPolicy,gateFor,isTerminalEvent,pendingRetry} from './model.js';
+import {updateVariableBlocks,innerTagBlocks} from './body.js';
+import {safeJson} from './messages.js';
 const mvuAdapters=new WeakMap();
 /** MVU 的变量表由酒馆助手持有；部分安装方式不会把 Mvu 接口挂到主窗口。 */
 export function mvuApiFor(hostWindow=globalThis.window) {
@@ -190,4 +192,86 @@ export function bindingCapability(api) {
     const available=!!(api?.getMvuData && api?.replaceMvuData);
     return {available,reason:available?'已连接 MVU；好感度与好感锁定以「故事导演.Coop.角色」中的变量为准，每轮直接更新。':
         '尚未检测到 MVU 读写接口；等待 MVU 就绪后读取好感度与锁定状态。'};
+}
+const PATCH_OPS=new Set(['add','replace','remove','move','copy','test']);
+function isValidPatchArray(patches,tag) {
+    if(!Array.isArray(patches) || patches.length>256) return false;
+    if(!patches.length) return /^json[_-]?patch$/i.test(tag);
+    return patches.every(p=>{
+        if(!object(p) || !PATCH_OPS.has(p.op) || typeof p.path!=='string' || !p.path.startsWith('/')) return false;
+        if(p.op==='add' || p.op==='replace' || p.op==='test') return Object.hasOwn(p,'value');
+        if(p.op==='move' || p.op==='copy') return typeof p.from==='string' && p.from.startsWith('/');
+        return true;
+    }) && patches.some(p=>p.op!=='test');
+}
+function scanPatchTagMeta(text,{isRegex=false}={}) {
+    const lastClose=new Map();
+    let firstClose=null;
+    for(const m of text.matchAll(/<\\?\/(json[_-]?patch)\s*>/gi)) {
+        if(!firstClose) firstClose=m[1];
+        lastClose.set(m[1].toLowerCase(),m.index);
+    }
+    const openRe=isRegex?/<(json[_-]?patch)(?=[\s>/\\[])[^<>]*>/gi:/<(json[_-]?patch)(?=[\s>/])[^<>]*>/gi;
+    let open=null;
+    for(const m of text.matchAll(openRe)) {
+        if(!open) open=m[1];
+        const closePos=lastClose.get(m[1].toLowerCase());
+        if(closePos!==undefined && closePos>=m.index+m[0].length) return {pair:m[1],open};
+    }
+    return {pair:null,open:open || (isRegex?firstClose:null)};
+}
+/** 探测当前角色卡使用的 JSON Patch 内层标签名（保留原始大小写）。 */
+export function detectJsonPatchTag(context,messages=[],lorebookTexts=[],fallback='JSONPatch') {
+    for(let i=messages.length-1,checked=0;i>=0 && checked<15;i--) {
+        const msg=messages[i];
+        if(!msg || msg.is_user || msg.is_system || typeof msg.mes!=='string') continue;
+        checked++;
+        if(!/<UpdateVariable\b/i.test(msg.mes)) continue;
+        for(const block of updateVariableBlocks(msg.mes).reverse()) {
+            for(const {tag,content} of innerTagBlocks(block).blocks.reverse()) {
+                const trimmed=content.trim();
+                if(!trimmed.startsWith('[')) continue;
+                try {
+                    if(isValidPatchArray(safeJson(trimmed),tag)) return tag;
+                } catch { /* Ignore malformed patch array in live message. */ }
+            }
+        }
+    }
+    const group=context?.groupId?(context.groups || []).find(g=>String(g.id)===String(context.groupId)):null;
+    const cards=group?(context.characters || []).filter(c=>(group.members || []).includes(c?.avatar)):
+        [context?.characters?.[context?.characterId]].filter(Boolean);
+    const tier1=[], tier2=[], push=(list,value)=>{if(typeof value==='string' && value) list.push(value);};
+    for(const card of cards) {
+        push(tier1,card.data?.first_mes);push(tier1,card.first_mes);
+    }
+    if(Array.isArray(lorebookTexts)) for(const text of lorebookTexts) push(tier1,text);
+    for(const card of cards) {
+        const rawEntries=card.data?.character_book?.entries;
+        const entries=Array.isArray(rawEntries)?rawEntries:object(rawEntries)?Object.values(rawEntries):[];
+        for(const entry of entries) {
+            if(!entry || entry.disable===true || entry.enabled===false) continue;
+            push(tier1,entry.content);
+        }
+    }
+    for(const card of cards) {
+        for(const field of ['system_prompt','post_history_instructions','description']) {
+            push(tier1,card.data?.[field]);push(tier1,card[field]);
+        }
+    }
+    for(const card of cards) {
+        for(const s of card.data?.extensions?.regex_scripts || []) {
+            if(!s || s.disabled===true || s.enabled===false) continue;
+            push(tier2,s.findRegex);
+        }
+    }
+    for(const tier of [tier1,tier2]) {
+        let firstOpen=null;
+        for(const text of tier) {
+            const {pair,open}=scanPatchTagMeta(text,{isRegex:tier===tier2});
+            if(pair) return pair;
+            if(!firstOpen && open) firstOpen=open;
+        }
+        if(firstOpen) return firstOpen;
+    }
+    return fallback;
 }
