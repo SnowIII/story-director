@@ -1405,17 +1405,23 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
         '　· 如果还没收干净，就继续写余波；下一轮仍可补报这两个收尾字段，不会因为“没有下一拍”而失去回报通道。',
       ];
     }
+    const instructions = [];
+    if (hasCoop || hasCoopDirectorReport) {
+      instructions.push('　· 不写主线、间章、支线或插曲的落拍回报。');
+      if (hasCoop) instructions.push(byExtra
+        ? '　· 好感数值由额外变量模型更新，讲故事的人不写 <UpdateVariable>。'
+        : '　· 好感回报合并到回复末尾的 <UpdateVariable>，不写进故事正文。');
+      instructions.push(hasCoopDirectorReport
+        ? '　· 正文模型按本轮 Coop 指引，在变量块外输出导演事件或场景确认的 <CoopReport>。'
+        : '　· 本轮不输出独立报告标签。');
+    } else {
+      instructions.push('　· **不要写任何 `故事导演.*` 回报** —— 没有要落的拍，写了只会把状态弄脏；',
+        '　· 也**不要**把 `_.set` / `<UpdateVariable>` / `<故事导演审查>` 这类东西写进正文；');
+    }
     return [
       inInterlude ? '【现在这一轮没有要演的画面】' : '【现在这一轮没有要演的拍】',
       '插件还没有给你这一轮的任务（还没排拍，或者本章的拍已经演完了）。',
-      hasCoop ? '　· 不写主线、间章、支线或插曲的落拍回报；好感／Coop 仍按本轮变量更新契约回报。' :
-        '　· **不要写任何 `故事导演.*` 回报** —— 没有要落的拍，写了只会把状态弄脏；',
-      hasCoop ? (hasCoopDirectorReport
-        ? (byExtra
-          ? '　· 好感数值由额外变量模型更新，讲故事的人不写 <UpdateVariable>；导演事件／场景确认由正文模型按本轮注入要求输出 <CoopReport>。'
-          : '　· 好感数值更新合并到回复末尾的 <UpdateVariable>，不写进故事正文；导演事件／场景确认按本轮注入要求输出 <CoopReport>。')
-        : '　· 好感回报合并到回复末尾的 <UpdateVariable>，不写进故事正文，不输出独立报告标签。') :
-        '　· 也**不要**把 `_.set` / `<UpdateVariable>` / `<故事导演审查>` 这类东西写进正文；',
+      ...instructions,
       '　· 把故事自然地演下去就行：世界照常运转，插件排好拍之后会在注入里告诉你。',
     ];
   }

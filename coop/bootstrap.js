@@ -14,6 +14,10 @@ export function createCoopSystem(hooks={}) {
     };
     const ready=()=>runtime.store.scope===host.scope()?(runtime.loading || Promise.resolve()):runtime.load();
     on(types.CHAT_CHANGED || 'chat_id_changed',async()=>{await runtime.load();});
+    for(const name of [types.WORLDINFO_SETTINGS_UPDATED || 'worldinfo_settings_updated',
+        types.WORLDINFO_UPDATED || 'worldinfo_updated',types.CHARACTER_EDITED || 'character_edited']) {
+        on(name,()=>runtime.invalidatePatchTag());
+    }
     on(types.GENERATION_STARTED || 'generation_started',async(type,options,dryRun)=>{
         if(dryRun || ['quiet','impersonate'].includes(type)) return;
         await ready();

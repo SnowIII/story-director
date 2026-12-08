@@ -1,5 +1,5 @@
 import {hash,object} from './model.js';
-import {visibleBody,fingerprintBody,legacyBodyVariants,updateVariableBlocks,directorReportBlocks,instructionBlocks,instructionSourceVariants,innerTagBlocks} from './body.js';
+import {visibleBody,fingerprintBody,previousPatchFingerprint,legacyBodyVariants,updateVariableBlocks,directorReportBlocks,instructionBlocks,instructionSourceVariants,innerTagBlocks} from './body.js';
 import {extractNsCommands,parseCommandLiteral} from '../model.js';
 export {visibleBody,stripReport} from './body.js';
 export const REPORT_TAG='CoopReport';
@@ -23,10 +23,12 @@ export function sourceMap(messages,{legacyStatus=false}={}) {
         if(!cached || cached.raw!==message.mes || cached.salt!==salt || cached.instructions!==instructions) {
             const options={keepImagePlaceholders:!!message.is_user,keepStatusPlaceholders:legacyStatus};
             const body=visibleBody(message.mes,options), version='v2:'+hash(fingerprintBody(message.mes,options)+salt);
+            const previous=previousPatchFingerprint(message.mes,options);
             const variants=message.is_user?instructionSourceVariants(message.mes,blocks):[message.mes];
             cached={raw:message.mes,salt,instructions,body,version,versions:[...new Set([
                 'v2:'+hash(fingerprintBody(message.mes,{keepImagePlaceholders:true,keepStatusPlaceholders:legacyStatus})+salt),
                 ...(/<UpdateVariable\b/i.test(String(message.mes || ''))?['v2:'+hash(fingerprintBody(message.mes,{...options,legacyPatchStart:true})+salt)]:[]),
+                ...(previous===null?[]:['v2:'+hash(previous+salt)]),
                 // 旧版曾把状态栏占位符计入指纹；只重建已知显示标记，不信任缓存声称的旧哈希。
                 ...(legacyStatus?[]:[message.mes,String(message.mes || '')+'\n<StatusPlaceHolderImpl/>'].flatMap(value=>[false,true].map(keepImagePlaceholders=>
                     'v2:'+hash(fingerprintBody(value,{...options,keepImagePlaceholders:keepImagePlaceholders || options.keepImagePlaceholders,keepStatusPlaceholders:true})+salt)))),

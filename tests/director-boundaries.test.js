@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import {EventEmitter} from 'node:events';
 import * as model from '../model.js';
 import {createMessageRefreshQueue} from '../message-render.js';
 import {designTemplates} from '../coop/design-worldbook.js';
@@ -46,6 +47,231 @@ function fixture() {
     return {host,c,run,seed,currentData,events,api};
 }
 
+function aiReply(mes) {
+    return {name:'角色A', is_user:false, is_system:false, mes, swipe_id:0, swipes:[mes]};
+}
+
+function landing(section = '主线') {
+    return `<UpdateVariable>_.set('故事导演.${section}.本拍已落', true);</UpdateVariable>`;
+}
+
+function beatFixture() {
+    const f = fixture();
+    f.seed();
+    const chat = f.host.chat;
+    chat.push(aiReply('开场'), aiReply('铺垫'));
+    const signals = new EventEmitter();
+    f.c.eventSource = signals;
+    f.run(`bindDirectorSignals();
+        Object.assign(settings().run, {beatAt:aiMessageCount(), lastCount:aiMessageCount(), focusBeat:1, opSeen:true});`);
+    const receive = message => {
+        const id = chat.push(message) - 1;
+        signals.emit('message_received', id);
+        return message;
+    };
+    return {...f, chat, signals, receive, evaluate:() => f.run('evaluateDirector()'),
+        beat:() => f.run('currentBeat(mainState())')};
+}
+
+test('rolling hidden AI history keeps the default one-reply beat interval', async () => {
+    const f = beatFixture();
+    for (let i = 0; i < 2; i++) {
+        f.receive(aiReply(landing()));
+        f.chat[i].is_system = true;
+        await f.evaluate();
+        assert.equal(f.beat(), i + 2);
+    }
+    f.chat[0].is_system = false;
+    await f.evaluate();
+    assert.equal(f.beat(), 3, 'unhiding history is not another reply');
+});
+
+for (const section of ['主线', '间章']) {
+    test('a hidden newest ' + section + ' reply supplies its own landing report', async () => {
+        const f = beatFixture();
+        if (section === '间章') {
+            f.run(`settings().story.间章 = {...emptyInterlude(), 进行中:true, 标题:'间章', 拍:['散步','回家']}`);
+        }
+        const message = aiReply(landing(section));
+        if (section === '主线') message.is_system = true; // another extension hid it first
+        f.receive(message);
+        message.is_system = true;
+        await f.evaluate();
+        assert.equal(f.run(`settings().story.${section}.当前拍`), 2);
+    });
+}
+
+test('a hidden non-landing reply cannot borrow a previous visible landing report', async () => {
+    const f = beatFixture();
+    f.chat[1] = aiReply(landing());
+    f.run('settings().minReplies = 0');
+    f.receive(aiReply('本轮只是铺垫')).is_system = true;
+    await f.evaluate();
+    assert.equal(f.beat(), 1);
+});
+
+test('one reported landing advances only once when MVU and message signals repeat at zero interval', async () => {
+    const f = beatFixture();
+    f.run('settings().minReplies = 0');
+    f.receive(aiReply(landing()));
+    f.signals.emit('mag_variable_update_ended', f.currentData());
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.beat(), 2);
+    f.signals.emit('message_updated', f.chat.length - 1);
+    await f.evaluate();
+    assert.equal(f.beat(), 2);
+
+    f.run('persistChatSlice()');
+    const reopened = fixture();
+    reopened.host.chat.push(...structuredClone(f.chat));
+    reopened.c.extension_settings[f.run('ID')] = JSON.parse(f.run('JSON.stringify(store())'));
+    await reopened.run('evaluateDirector()');
+    assert.equal(reopened.run('currentBeat(mainState())'), 2, 'reloading does not replay this landing');
+});
+
+test('MVU-only hosts honor a hidden reply but require an actual assistant turn', async () => {
+    for (const hasReply of [false, true]) {
+        const f = beatFixture();
+        f.chat.splice(0);
+        f.run('settings().run.opSeen = false; settings().run.beatAt = 0');
+        if (hasReply) f.receive({...aiReply('变量指令已从正文移除'), is_system:true});
+        const live = {stat_data:{[model.NS]:{主线:{本拍已落:true}}}};
+        f.signals.emit('mag_variable_update_ended', live);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(f.beat(), hasReply ? 2 : 1);
+    }
+});
+
+test('only character replies count toward pacing, including hidden character replies', () => {
+    const f = beatFixture();
+    f.chat.push({name:'角色A', is_user:false, is_system:true, mes:'隐藏的开场白'});
+    assert.equal(f.run('aiMessageCount()'), 3, 'a hidden greeting has no swipe metadata');
+    f.chat.push({name:'旁白', is_user:false, is_system:false, mes:'旁白', extra:{type:'narrator'}},
+        {name:'User', is_user:true, is_system:true, mes:'用户楼'},
+        {name:'SillyTavern System', is_user:false, is_system:true, mes:landing(), extra:{type:'generic'}},
+        {name:'角色A', is_user:false, is_system:true, mes:'工具调用', extra:{tool_invocations:[{}]}});
+    assert.equal(f.run('aiMessageCount()'), 3);
+    const tagged = {...aiReply('普通剧情'), extra:{type:'custom-character-tag'}};
+    f.chat.push(tagged);
+    assert.equal(f.run('aiMessageCount()'), 4);
+    tagged.is_system = true;
+    assert.equal(f.run('aiMessageCount()'), 4);
+});
+
+for (const mechanism of ['message_deleted', 'heartbeat']) {
+    test('a hidden floor can still be rolled back and regenerated via ' + mechanism, async () => {
+        const f = beatFixture();
+        f.run('settings().minReplies = 0');
+        const last = f.receive(aiReply(landing()));
+        await f.evaluate();
+        assert.equal(f.beat(), 2);
+        // A previous MVU snapshot is only evidence for rollback when a reply really disappears.
+        f.currentData().stat_data[model.NS].主线 = {当前拍:1, 本拍已落:false};
+        last.is_system = true;
+        await f.evaluate();
+        assert.equal(f.beat(), 2);
+        f.chat.pop();
+        if (mechanism === 'message_deleted') f.signals.emit('message_deleted', f.chat.length);
+        else await f.evaluate();
+        assert.equal(f.beat(), 1);
+        f.receive(aiReply(landing()));
+        await f.evaluate();
+        assert.equal(f.beat(), 2);
+    });
+}
+
+function captureMessageTimers(f) {
+    const timers = [];
+    f.c.window.setTimeout = callback => { timers.push(callback); return callback; };
+    f.c.window.clearTimeout = callback => {
+        const index = timers.indexOf(callback);
+        if (index >= 0) timers.splice(index, 1);
+    };
+    return async () => {
+        while (timers.length) {
+            timers.shift()();
+            await new Promise(resolve => setImmediate(resolve));
+        }
+    };
+}
+
+test('the receive fallback handles a hidden reply before ST initializes its first swipe', async () => {
+    const f = beatFixture();
+    const flush = captureMessageTimers(f);
+    const message = f.receive({name:'角色A', is_user:false, is_system:true, mes:landing()});
+    message.swipe_id = 0;
+    message.swipes = [message.mes];
+    await flush();
+    assert.equal(f.beat(), 2);
+});
+
+test('a delayed message event cannot consume a newer reply or its replacement swipe', async () => {
+    for (const replaceSwipe of [false, true]) {
+        const f = beatFixture();
+        const flush = captureMessageTimers(f);
+        const message = f.receive(aiReply('还未落拍'));
+        if (replaceSwipe) {
+            message.swipes.push(landing());
+            message.swipe_id = 1;
+            message.mes = message.swipes[1];
+        } else {
+            f.chat.push(aiReply(landing()));
+        }
+        // Only the old message emitted an event. Run its timeout and any nested callbacks.
+        await flush();
+        assert.equal(f.beat(), 1);
+        await f.evaluate();
+        assert.equal(f.beat(), 2, 'a fresh evaluation sees the new reply');
+    }
+});
+
+test('an MVU update that finishes after a chat switch cannot advance the new chat', async () => {
+    const f = beatFixture();
+    f.receive(aiReply('A 的回复'));
+    const oldUpdate = {stat_data:{[model.NS]:{主线:{本拍已落:false}}}};
+    f.signals.emit('mag_variable_update_started', oldUpdate);
+    f.host.name = 'chat-b';
+    f.chat.splice(0, f.chat.length, aiReply(landing()));
+    f.seed();
+    f.signals.emit('mag_variable_update_ended', oldUpdate);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(oldUpdate.stat_data[model.NS].主线.本拍已落, false);
+    assert.equal(f.beat(), 1);
+});
+
+test('loading a chat with hidden history preserves the old clock once across reloads', async () => {
+    const f = beatFixture();
+    f.chat.push({...aiReply('已隐藏的旧楼'), is_system:true}, {...aiReply('另一条老回复'), is_system:true});
+    // Simulate a 0.49.2 active chat loaded from the persisted settings.
+    f.run(`const legacy = {chatId:chatKey(), armedAt:1, beatAt:2, lastCount:2, focusBeat:1};
+        store().run = legacy; store().chats[chatKey()].run = legacy;`);
+    await f.evaluate();
+    assert.equal(f.run('roundsSinceArmed()'), 1);
+    assert.equal(f.run('aiMessageCount() - settings().run.beatAt'), 0);
+    f.run('persistChatSlice(); extension_settings[ID] = JSON.parse(JSON.stringify(store()))');
+    f.chat[2].is_system = false;
+    await f.evaluate();
+    assert.equal(f.run('roundsSinceArmed()'), 1, 'unhiding on reload must not add a turn');
+    f.receive(aiReply(landing()));
+    await f.evaluate();
+    assert.equal(f.run('roundsSinceArmed()'), 2);
+    assert.equal(f.beat(), 2);
+});
+
+test('migration with every historical AI reply hidden does not replay the old landing', async () => {
+    const f = beatFixture();
+    f.chat.splice(0, f.chat.length, {name:'User', is_user:true, mes:'接着说'},
+        {...aiReply('旧铺垫'), is_system:true}, {...aiReply(landing()), is_system:true});
+    f.run(`const legacy = {chatId:chatKey(), armedAt:0, beatAt:0, lastCount:0, focusBeat:1, opSeen:true};
+        store().run = legacy; store().chats[chatKey()].run = legacy;`);
+    await f.evaluate();
+    assert.equal(f.beat(), 1);
+    assert.equal(f.run('aiMessageCount()'), 2);
+    f.receive(aiReply(landing()));
+    await f.evaluate();
+    assert.equal(f.beat(), 2);
+});
+
 function generationFixture() {
     const f=fixture(),notices=[];let requests=0;
     f.c.window.toastr=Object.fromEntries(['info','warning','error','success'].map(type=>[type,message=>notices.push({type,message})]));
@@ -84,7 +310,8 @@ function coopModeFixture({onlyCoop=false}={}) {
     f.c.createCoopSystem=value=>{
         options=value;
         const syncMvu=Object.assign(async()=>{syncs++;},{updateLive:()=>{}});
-        return {syncMvu,occupies:()=>false,injection:()=>'<Coop>演出</Coop>',variableContract:()=>'<Coop>好感契约</Coop>'};
+        return {syncMvu,occupies:()=>false,turnContext:()=>({requiresDirectorReport:false}),
+            injection:()=>'<Coop>演出</Coop>',variableContract:()=>'<Coop>好感契约</Coop>'};
     };
     f.run(`makeBubble=()=>{};injectWandEntry=()=>{};exposeDiagnostics=()=>{};
         settings().autoInstallBook=false;settings().autoUpdateBook=false;

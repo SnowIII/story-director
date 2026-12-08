@@ -63,7 +63,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.2';
+const VERSION = '0.49.4';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -410,6 +410,7 @@ const DEFAULT = {
     /** 运行游标（每个聊天一份切片，随聊天切换）。 */
     run: {
         chatId: '',
+        replyClockVersion: 1,
         /**
          * ★ **就位基准**：插件开始管这个聊天时的 AI 回复数。
          *
@@ -483,6 +484,8 @@ const DEFAULT = {
         interludePin: '',
         /** 上一次换拍时的 AI 回复数。 */
         beatAt: 0,
+        /** 该轮的回报已使用；与 beatAt 分开，真实删楼时可以单独放开最短间隔。 */
+        lastLandedTurn: null,
         /** 本章开始时的 AI 回复数（只在真的开出一章时写）。 */
         chapterOpenedAt: 0,
         /**
@@ -616,6 +619,9 @@ function store() {
 function settings() {
     const box = store();
     ensureChatSlice(box);
+    if (box.run.replyClockVersion !== 1 && box.chatSliceKey && box.chatSliceKey === chatKey()) {
+        migrateReplyClock(box, window.SillyTavern?.getContext?.()?.chat);
+    }
     return box;
 }
 
@@ -645,11 +651,68 @@ function chatLabel() {
     } catch { return ''; }
 }
 
+// 酒馆的 system_message_types。其他扩展也能给正常角色回复写自定义 extra.type。
+const DIRECTOR_SYSTEM_TYPES = new Set([
+    'help', 'welcome', 'empty', 'generic', 'narrator', 'comment', 'slash_commands', 'formatting',
+    'hotkeys', 'macros', 'welcome_prompt', 'assistant_note', 'assistant_message',
+]);
+
+// 酒馆 /hide 只翻转 is_system。系统消息、旁白、注释和工具调用有独立的身份标志。
+function isDirectorReply(message) {
+    if (!message || message.is_user || DIRECTOR_SYSTEM_TYPES.has(message.extra?.type) || message.extra?.tool_invocations
+        || message.extra?.uses_system_ui || message.name === 'SillyTavern System') return false;
+    // 开场白和旧聊天可以没有生成时间或 swipes。无作者、无角色也无生成记录的隐藏行不作回复。
+    return !message.is_system || message.is_user === false || !!message.original_avatar
+        || Array.isArray(message.swipes) || message.gen_started != null;
+}
+
 function aiMessageCount() {
     try {
         const ctx = window.SillyTavern?.getContext?.();
-        return (ctx?.chat || []).filter((m) => m && !m.is_user && !m.is_system).length;
+        return (ctx?.chat || []).filter(isDirectorReply).length;
     } catch { return 0; }
+}
+
+const COUNT_CURSORS = ['beatAt', 'chapterOpenedAt', 'aftermathAt', 'threadAt', 'interludeAt', 'epicAt', 'redesignAt'];
+
+function migrateReplyClock(s, messages) {
+    const rt = s.run;
+    // 切聊天/刷新时宿主可能先给出聊天 ID，随后才填充历史。不能用临时空列表覆盖旧基准。
+    if (!Array.isArray(messages) || !messages.length) {
+        if (rt.armedAt > 0 || rt.lastCount > 0 || COUNT_CURSORS.some(key => rt[key] > 0)) rt.replyClockVersion = 0;
+        return;
+    }
+    const oldCount = messages.filter(m => m && !m.is_user && !m.is_system).length;
+    const count = messages.filter(isDirectorReply).length;
+    // 即使把当前所有非用户楼都算上仍少于旧游标，升级前确有删楼，保留这次回退信号。
+    const removed = Number(rt.lastCount) - messages.filter(m => m && !m.is_user).length;
+    // 保留已经过的轮数。旧游标可能被滚动隐藏甩在未来，此时从现在继续等。
+    const rebase = value => Math.max(0, count - Math.max(0, oldCount - Number(value)));
+    for (const key of [...COUNT_CURSORS, 'lastGenerateAt', 'lastCount', 'focusBeatSince']) {
+        if (rt[key] > 0) rt[key] = rebase(rt[key]);   // 这些字段的 0 意为尚无基准
+    }
+    for (const key of ['armedAt', 'coopPausedAt']) {
+        if (rt[key] != null && rt[key] !== '' && Number.isFinite(Number(rt[key]))) rt[key] = rebase(rt[key]);
+    }
+    if (removed > 0) rt.lastCount = count + removed;
+    // 旧版可能在全部 AI 楼隐藏后把 beatAt 夹成 0。加载旧历史不能再消费里面最后一条回报。
+    if (oldCount === 0 && count > 0) rt.lastLandedTurn = count;
+    else if (rt.beatAt > 0) rt.lastLandedTurn = rt.beatAt;
+    if (Array.isArray(rt.retiredEpics)) {
+        for (const entry of rt.retiredEpics) {
+            if (Number.isFinite(entry?.atCount)) entry.atCount = rebase(entry.atCount);
+        }
+    }
+    for (const thread of Object.values(s.story?.支线 || {})) {
+        const started = thread?.[THREAD_FIELDS.started];
+        const raw = unwrap(started);
+        if (!/^\d+$/.test(String(raw))) continue;    // ISO 时间保留原样
+        const next = String(rebase(raw));
+        if (isPlainObject(started)) started.value = next;
+        else thread[THREAD_FIELDS.started] = next;
+    }
+    rt.replyClockVersion = 1;
+    save();
 }
 
 /** 这份切片还没播过就位基准？（老存档 / 老版本留下的切片） */
@@ -1206,41 +1269,37 @@ function bindVariableInterception() {
     return bound;
 }
 
-/**
- * 兜底：MVU 说「这一楼处理完了」时，如果拦截器没吃到命令，直接从这一楼正文里现抠我们的命令，
- * 套用到**活变量**上（那一刻改的与 MVU 同源、不会被覆盖）。跳过 `_.add`，重放增量会翻倍。
- */
-function reconcileFromLatestMessage(live) {
+/** ST 的消息事件带楼号；MVU 的结束事件只带变量。两条路径都跟踪同一条回复和 swipe。 */
+function captureDirectorReply(id = chat.findLastIndex(isDirectorReply)) {
+    const message = chat[id];
+    return { scope: chatKey(), id, message, swipe: message?.swipe_id ?? 0 };
+}
+
+function isSameReplyVersion(reply) {
+    return reply.scope === chatKey() && chat[reply.id] === reply.message && (reply.message?.swipe_id ?? 0) === reply.swipe;
+}
+
+function isCurrentDirectorReply(reply) {
+    return isSameReplyVersion(reply) && reply.id === chat.findLastIndex(isDirectorReply);
+}
+
+/** MVU 命令事件没送达时，从本次回复补写活变量。跳过增量命令，避免重放时翻倍。 */
+function reconcileFromLatestMessage(live, reply = captureDirectorReply()) {
     if (settings().onlyCoop) return false;
     try {
         const root = live && isPlainObject(live.stat_data) ? live.stat_data : rootOf();
-        if (!isPlainObject(root) || !Array.isArray(chat)) return false;
-        for (let i = chat.length - 1; i >= 0; i--) {
-            const message = chat[i];
-            if (!message || message.is_user || message.is_system || typeof message.mes !== 'string') continue;
-            const commands = extractNsCommands(message.mes).filter((command) => command.type !== 'add');
-            if (!commands.length) return false;
-            const before = JSON.stringify(root[NS] ?? null);
-            applyNsCommands(root, commands);
-            const changed = JSON.stringify(root[NS] ?? null) !== before;
-            if (changed) console.debug(`[故事导演] 兜底：从第 ${i} 楼正文补写了变量（命令事件没送到）`);
-            return changed;
-        }
+        if (!isPlainObject(root) || typeof reply.message?.mes !== 'string') return false;
+        const commands = extractNsCommands(reply.message.mes).filter((command) => command.type !== 'add');
+        if (!commands.length) return false;
+        const before = JSON.stringify(root[NS] ?? null);
+        applyNsCommands(root, commands);
+        const changed = JSON.stringify(root[NS] ?? null) !== before;
+        if (changed) console.debug(`[故事导演] 兜底：从第 ${reply.id} 楼正文补写了变量（命令事件没送到）`);
+        return changed;
     } catch (error) {
         console.debug('[故事导演] 兜底补写失败', error);
+        return false;
     }
-    return false;
-}
-
-/** 最新一楼**回复**（AI 消息）的原文；没有就返回 null。 */
-function latestReplyText() {
-    if (!Array.isArray(chat)) return null;
-    for (let i = chat.length - 1; i >= 0; i--) {
-        const message = chat[i];
-        if (!message || message.is_user || message.is_system || typeof message.mes !== 'string') continue;
-        return message.mes;
-    }
-    return null;
 }
 
 /**
@@ -1264,9 +1323,11 @@ function latestReplyText() {
  *   只能继续信变量 —— 否则所有聊天都会卡在「模型报了、插件不认」。
  *   一旦见过一次（`run.opSeen`），以后一律只认原文：**这一楼没写 = 没落**。
  */
-function landingReportedByReply(kind) {
-    const text = latestReplyText();
-    if (text === null) return null;
+function landingReportedByReply(kind, reply = captureDirectorReply(), count = aiMessageCount()) {
+    // MVU、消息兜底和刷新都可能再次读到同一楼；一条回复最多推进一拍。
+    if (!reply.message || settings().run.lastLandedTurn === count) return false;
+    const text = reply.message?.mes;
+    if (typeof text !== 'string') return null;
     const flags = landingOpsInReply(text);
     const want = kind === 'interlude' ? flags.interlude : flags.main;
     if (flags.hasAnyOp) {
@@ -1337,7 +1398,8 @@ async function ensureNamespace(options = {}) {
 }
 
 async function ensureNamespaceImpl({ notify = false, live = null } = {}) {
-    if (settings().onlyCoop) return false;
+    const s = settings();
+    if (s.onlyCoop || s.run.replyClockVersion === 0) return false;
     const api = mvu();
     // ★ **先看有没有回退**（删楼 / 回退一层），而且必须在**任何写 MVU 之前**：
     //   否则我们会先把手里的旧进度推回去，把「快照里那个更早的进度」覆盖掉，就再也退不回来了
@@ -1919,8 +1981,9 @@ function syncMainInjection() {
         // ★ 0.27.11：契约**按幕给示例** —— 间章时段不该再把主线那几条命令摆在模型面前。
         // ★ 0.35.0：把「这一轮那一拍」和「谁来写变量」一起交给契约块 ——
         //   契约是唯一到得了**额外变量模型**的通道（见 landingByExtraModel 的注释）。
-        const coopContract = coop?.variableContract() || '';
-        const coopInjection = coop?.injection() || '';
+        const coopTurn = coop?.turnContext();
+        const coopContract = coop?.variableContract(coopTurn) || '';
+        const coopInjection = coop?.injection(coopTurn) || '';
         const strengthenOutline = s.strengthenOutline === true;
         const root = rootOf();
         const main = mainOf(root);
@@ -1935,7 +1998,7 @@ function syncMainInjection() {
                 beat: currentBeatLine(),
                 landingBy: landingByExtraModel() ? 'extra' : '',
                 hasCoop: !!coopContract,
-                hasCoopDirectorReport: coopInjection.includes('<CoopReport>'),
+                hasCoopDirectorReport: coopTurn?.requiresDirectorReport,
                 strengthenOutline,
                 anchor: strengthenOutline ? currentAnchor(main) : '',
                 chapterClosing,
@@ -2011,13 +2074,13 @@ const refreshCleanedMessage = createMessageRefreshQueue({
 });
 
 /** 模型有时会把注入的状态块抄进正文：确定性剥离（只动我们自己那个标签）。 */
-function stripStatusEcho(messageId) {
+function stripStatusEcho(messageId, { harvest = true } = {}) {
     try {
         // ★ 0.36.1：**先收割审查标签**（放在「没有状态标签就 return」之前）——
         //   message_received 那两条路是直接调本函数的，挂在外层那条上会漏。
-        harvestReviewTag(messageId);
+        if (harvest) harvestReviewTag(messageId);
         const msg = chat?.[messageId];
-        if (!msg || msg.is_user || msg.is_system || typeof msg.mes !== 'string') return false;
+        if (!isDirectorReply(msg) || typeof msg.mes !== 'string') return false;
         const before = msg.mes;
         if (!before.includes(STATUS_TAG)) return false;
         let after = before.replace(new RegExp(`<${STATUS_TAG}>[\\s\\S]*?<\\/${STATUS_TAG}>`, 'gi'), '');
@@ -2056,7 +2119,7 @@ function stripStatusEcho(messageId) {
 function harvestReviewTag(messageId) {
     try {
         const msg = chat?.[messageId];
-        if (!msg || msg.is_user || msg.is_system || typeof msg.mes !== 'string') return false;
+        if (!isDirectorReply(msg) || typeof msg.mes !== 'string') return false;
         const before = msg.mes;
         const hasSelfCheck = before.includes(SELF_CHECK_TAG);
         if (!hasSelfCheck && !before.includes(REVIEW_TAG) && !before.includes(REVIEW_NOTE_TAG)) return false;
@@ -2152,17 +2215,6 @@ function harvestReviewTag(messageId) {
         console.debug('[故事导演] 收割审查标签失败', error);
         return false;
     }
-}
-
-function stripStatusEchoFromLatest() {
-    try {
-        for (let i = chat.length - 1; i >= 0; i--) {
-            const m = chat[i];
-            if (!m || m.is_user || m.is_system) continue;
-            return stripStatusEcho(i);      // 收割在里面（0.36.1）
-        }
-    } catch { /* ignore */ }
-    return false;
 }
 
 function cleanupStatusEchoInChat({ notify = true } = {}) {
@@ -3713,7 +3765,7 @@ async function applyChapter(chapter, { live = null, quiet = false, keep = undefi
     await patchMain(fields, { live });
     const rt = s.run;
     rt.focusBeat = played + 1;
-    rt.beatAt = aiMessageCount();
+    markBeatTurn(rt);
     rt.outlineReceipt = null;
     rt.outlineHold = '';
     // ★ **只有真的开出一章**（played === 0）才播「这一章」的基准：
@@ -3781,7 +3833,7 @@ async function applyInterludeChapter(chapter, { live = null, quiet = false } = {
     rt.focusStale = '';
     rt.setupNote = '';
     rt.beatNote = '';
-    rt.beatAt = aiMessageCount();
+    markBeatTurn(rt);
     rt.interludeAt = rt.beatAt;
     rt.lastInterlude = String(chapter?.[IL.title] ?? '').trim();
     // ⚠ 不在这里动审查额度：章的身份与额度由 applyChapter 在**真开出下一章**时统一重置
@@ -4611,14 +4663,15 @@ function noteAttempt(ok, error) {
  *   3. 自动换章：整章走完（拍演完 + 章目标达成 + 场景收尾）→ 请神谕开新章；
  *   4. 自动续支线 / 插曲：按回复数节奏补充（有并发上限）。
  */
-async function evaluateDirector({ live = null } = {}) {
+async function evaluateDirector({ live = null, reply } = {}) {
+    if (reply && !isCurrentDirectorReply(reply)) return;
     if (settings().onlyCoop) { syncMainInjection(); return; }
     if (coop?.occupies()) { syncMainInjection(); return; }
     if (evaluating) return;
     evaluating = true;
     try {
         const s = settings();
-        if (!s.enabled) return;
+        if (!s.enabled || s.run.replyClockVersion === 0) return;
         if (!mvu()) return;
         // 变量树在不在（剧情状态本身住在插件里，见 ensureNamespace 上方那段说明）
         if (!isPlainObject((live && live.stat_data) || mvuData()?.stat_data)) return;
@@ -4654,6 +4707,7 @@ async function evaluateDirector({ live = null } = {}) {
 
         // 支线收尾扫描：落的标完成、超期没动的标「已收尾」（放在前面，这样任何分支都不会漏掉它）
         await sweepThreads({ live });
+        if (key !== chatKey() || (reply && !isCurrentDirectorReply(reply))) return;
 
         // 幕的开关：模型只能在「间章」时段里写 间章.* 的变量
         syncInterludeWrites();
@@ -4696,7 +4750,7 @@ async function evaluateDirector({ live = null } = {}) {
 
             // ★ 0.38.3：换拍的依据从「变量里那个 true」改成「**这一轮回复里模型自己写的**那条命令」。
             //   三态：true 落了 / false 这一楼没报 / null 判定不了（宿主把变量块摘掉了 → 退回旧行为）。
-            const ilReport = landingReportedByReply('interlude');
+            const ilReport = landingReportedByReply('interlude', reply, count);
             const interludeLanded = ilReport === null ? truthy(chapter[IL.beatDone]) : ilReport;
 
             // ★ 0.38.2：**插件不认的 `本拍已落` 一律收回来**（与主线 0.38.0 那条同一纪律）。
@@ -4727,7 +4781,7 @@ async function evaluateDirector({ live = null } = {}) {
                     const focus = Math.max(1, Math.round(toNumber(rt.focusInterlude, 0)) || ilBeat);
                     const next = Math.min(ilBeats.length + 1, Math.max(ilBeat, focus + 1));
                     rt.focusInterlude = next;
-                    rt.beatAt = count;
+                    markBeatTurn(rt, count);
                     save();
                     await patchInterlude({ [IL.beat]: next, [IL.beatDone]: false }, { live });
                     toast(next > ilBeats.length
@@ -4747,7 +4801,7 @@ async function evaluateDirector({ live = null } = {}) {
                 if (typeof oracleApi()?.run !== 'function' || !s.autoDirector) return;
                 if (blockedByCooldown(s, count, rt)) return;
                 rt.aftermathAt = count;
-                rt.beatAt = count;
+                markBeatTurn(rt, count);
                 markGenerated(rt, count);
                 save();
                 await rememberInterlude(chapter, { live });
@@ -4903,7 +4957,7 @@ async function evaluateDirector({ live = null } = {}) {
         // ★ 0.38.3：主线的换拍依据也改成「**这一轮回复里模型自己写的**那条命令」——
         //   与间章同一套（见 landingReportedByReply 的长注释：常驻变量分不清「旧值」与「新回报」，
         //   用户报的「新章刚开、第 1 拍自己就落地了」就是旧值被当新回报吃了）。
-        const mainReport = landingReportedByReply('main');
+        const mainReport = landingReportedByReply('main', reply, count);
         let mainLanded = mainReport === null ? truthy(main[KEY_BEAT_DONE]) : mainReport;
 
         // 大纲遵循强化只负责“写前合理性检查”（handleBeatReview）与当前锚点引导。
@@ -4921,7 +4975,7 @@ async function evaluateDirector({ live = null } = {}) {
                 const focus = Math.max(1, Math.round(toNumber(rt.focusBeat, 0)) || beat);
                 const next = Math.min(total + 1, Math.max(beat, focus + 1));
                 rt.focusBeat = next;
-                rt.beatAt = count;
+                markBeatTurn(rt, count);
                 rt.focusBeatSince = count;          // 换拍了：同一拍的「连着演了几轮」重新计时
                 rt.focusStale = '';
                 rt.landedHold = '';                 // 换拍了 → 上一条「已落等换拍」的回执作废
@@ -4984,7 +5038,7 @@ async function evaluateDirector({ live = null } = {}) {
             //   这种无关的节流推迟（以前正是它让「拍演完却不换章」）。冷却要在收尾之后才生效。
             if (typeof oracleApi()?.run !== 'function') return;
             rt.aftermathAt = count;
-            rt.beatAt = count;
+            markBeatTurn(rt, count);
             markGenerated(rt, count);
             save();
             await rememberChapter(main, { live });
@@ -5184,8 +5238,6 @@ async function rememberInterlude(chapter, { live = null } = {}) {
  * 只动「按回复数记账」的游标；focusBeat / 章史这些**表示剧情进度**的字段一概不碰 ——
  * 回退的是聊天记录，不是已经演过的剧情。
  */
-const COUNT_CURSORS = ['beatAt', 'chapterOpenedAt', 'aftermathAt', 'threadAt', 'interludeAt', 'epicAt', 'redesignAt'];
-
 function repairRunCursors(rt, count) {
     if (!Number.isFinite(count)) return false;
     let changed = false;
@@ -5214,6 +5266,12 @@ function blockedByCooldown(s, count, rt) {
     return since < cooldown;
 }
 
+/** 换拍或采用新计划时记下本轮，后续心跳不能再把同一楼算作新拍的落拍依据。 */
+function markBeatTurn(rt, count = aiMessageCount()) {
+    rt.beatAt = count;
+    rt.lastLandedTurn = count;
+}
+
 /** 记下「刚刚生成过一次」（跨线节流用）。 */
 function markGenerated(rt, count) {
     rt.lastGenerateAt = count;
@@ -5229,14 +5287,16 @@ function markGenerated(rt, count) {
  *
  * 触发条件只有「回复数变少」；退回目标由纯函数 `beatRollbackTarget` 判定（见它的注释）。
  */
-function syncBeatBackOnRollback(count) {
+function syncBeatBackOnRollback(count, snapshot = mvuData()?.stat_data?.[NS]) {
     const rt = settings().run;
     const target = beatRollbackTarget({
         count,
         lastCount: rt.lastCount,
         mine: getPath(storyNs(), `${MAIN_SECTION}.${KEY_BEAT}`),
-        snapshot: getPath(mvuData()?.stat_data?.[NS], `${MAIN_SECTION}.${KEY_BEAT}`),
+        snapshot: getPath(snapshot, `${MAIN_SECTION}.${KEY_BEAT}`),
     });
+    // 删楼后旧证据到此为止；同一楼号重新生成时按新回复计。
+    if (rt.lastLandedTurn > count) { rt.lastLandedTurn = count; save(); }
     rt.lastCount = count;
     if (target === null) return false;
     const story = storyNs();
@@ -5300,9 +5360,9 @@ async function sweepThreads({ live = null } = {}) {
     }
 }
 
-function scheduleEvaluate(delay = AFTER_MVU_DELAY) {
+function scheduleEvaluate(delay, reply) {
     window.clearTimeout(evaluateTimer);
-    evaluateTimer = window.setTimeout(() => { void evaluateDirector(); }, delay);
+    evaluateTimer = window.setTimeout(() => { void evaluateDirector({ reply }); }, delay);
 }
 
 // 阶段十一：事件绑定 / 神谕接口
@@ -5413,41 +5473,82 @@ function connectOracle() {
 
 /** 接上所有可能送达「MVU 变量更新完」的信号，外加不依赖事件总线的兜底。 */
 function bindDirectorSignals() {
+    // ST 重新生成时先删旧回复，再在同一楼号填入新回复；两者之间可能没有 MVU 心跳。
+    try {
+        eventSource?.on?.('message_deleted', () => {
+            const s = settings();
+            if (!s.enabled || s.onlyCoop || coop?.occupies() || !chatKey() || s.run.chatId !== chatKey()) return;
+            const count = aiMessageCount();
+            if (!(s.run.lastCount > count || s.run.lastLandedTurn > count)) return;
+            if (repairRunCursors(s.run, count)) save();
+            // 回退拍号只认剩余楼层的实际快照；聊天级副本可能仍保存着刚删掉的进度。
+            let snapshot = null;
+            try {
+                if (chat.length) snapshot = mvu()?.getMvuData?.({ type: 'message', message_id: 'latest' })?.stat_data?.[NS];
+            } catch { /* 楼层没有变量时只修轮数 */ }
+            if (syncBeatBackOnRollback(count, snapshot ?? null)) syncMainInjection();
+        });
+    } catch { /* ignore */ }
+    const updates = new WeakMap();
+    const onStarted = (variables) => {
+        if (variables && typeof variables === 'object') {
+            updates.set(variables, captureDirectorReply());
+        }
+    };
     const onEnded = (variables) => {
         if (settings().onlyCoop) return;
-        window.setTimeout(() => stripStatusEchoFromLatest(), 200);
+        const reply = updates.get(variables) || captureDirectorReply();
+        if (!isCurrentDirectorReply(reply)) return;
+        window.setTimeout(() => { if (isCurrentDirectorReply(reply)) stripStatusEcho(reply.id); }, 200);
         const live = variables && isPlainObject(variables.stat_data) ? variables : null;
         if (live && settings().enabled) void ensureNamespace({ live });
-        if (live) reconcileFromLatestMessage(live);
+        if (live) reconcileFromLatestMessage(live, reply);
         if (panel && !panel.hidden) renderDiagnostics();
-        if (live) { void evaluateDirector({ live }); return; }
-        scheduleEvaluate(AFTER_MVU_DELAY);
+        if (live) { void evaluateDirector({ live, reply }); return; }
+        scheduleEvaluate(AFTER_MVU_DELAY, reply);
     };
-    try { eventSource?.on?.('mag_variable_update_ended', onEnded); } catch { /* ignore */ }
     const helper = window.TavernHelper;
-    for (const fn of [helper?.eventOn, helper?._bind?._eventOn]) {
-        if (typeof fn !== 'function') continue;
-        try { fn.call(helper, 'mag_variable_update_ended', onEnded); } catch { /* ignore */ }
+    for (const [name, listener] of [['mag_variable_update_started', onStarted], ['mag_variable_update_ended', onEnded]]) {
+        try { eventSource?.on?.(name, listener); } catch { /* ignore */ }
+        for (const fn of [helper?.eventOn, helper?._bind?._eventOn]) {
+            if (typeof fn !== 'function') continue;
+            try { fn.call(helper, name, listener); } catch { /* ignore */ }
+        }
     }
-    for (const name of ['message_received', 'message_edited', 'message_swiped']) {
+    for (const name of ['message_received', 'message_edited', 'message_updated', 'message_swiped', 'message_sent']) {
         try {
             eventSource?.on?.(name, (id) => {
                 if (settings().onlyCoop) return;
-                if (typeof id !== 'number') { window.setTimeout(() => stripStatusEchoFromLatest(), 300); return; }
-                window.setTimeout(() => stripStatusEcho(id), 250);
-                window.setTimeout(() => stripStatusEcho(id), 4000);
+                // 发送用户楼也保留心跳兜底，落拍只能取发出时最近的角色回复。
+                const reply = captureDirectorReply(name !== 'message_sent' && Number.isInteger(id) ? id : undefined);
+                if (!isCurrentDirectorReply(reply)) {
+                    if (name === 'message_edited' && isDirectorReply(reply.message)) {
+                        // 编辑历史楼只清它自己的显示标签，旧审查结论不能参与当前剧情。
+                        window.setTimeout(() => {
+                            if (isSameReplyVersion(reply)) stripStatusEcho(reply.id, { harvest: false });
+                        }, 250);
+                    }
+                    return;
+                }
+                if (name !== 'message_updated' && name !== 'message_sent') {
+                    const clean = () => { if (isCurrentDirectorReply(reply)) stripStatusEcho(reply.id); };
+                    window.setTimeout(clean, 250);
+                    window.setTimeout(clean, 4000);
+                }
+                // MVU 的 MESSAGE_RECEIVED 有 3s throttle；迟到的回调只处理触发它的那一楼。
+                if (name !== 'message_edited') {
+                    window.setTimeout(() => {
+                        if (isCurrentDirectorReply(reply)) scheduleEvaluate(0, reply);
+                    }, AFTER_MESSAGE_DELAY);
+                }
             });
         } catch { /* ignore */ }
-    }
-    // 兜底：MVU 的 MESSAGE_RECEIVED 入口有 3s throttle，所以必须等够了再去读。
-    for (const name of ['message_received', 'message_updated', 'message_swiped', 'message_sent']) {
-        try { eventSource?.on?.(name, () => { window.setTimeout(() => scheduleEvaluate(0), AFTER_MESSAGE_DELAY); }); } catch { /* ignore */ }
     }
     for (const name of ['mag_variable_initiailized', 'mag_variable_initialized']) {
         try {
             eventSource?.on?.(name, () => {
                 if (settings().enabled) void ensureNamespace();
-                window.setTimeout(() => scheduleEvaluate(0), AFTER_MVU_DELAY);
+                scheduleEvaluate(AFTER_MVU_DELAY, captureDirectorReply());
             });
         } catch { /* ignore */ }
     }
@@ -6311,7 +6412,7 @@ async function saveMainFromForm() {
     if (changed) {
         const rt = settings().run;
         rt.focusBeat = 1;
-        rt.beatAt = aiMessageCount();
+        markBeatTurn(rt);
         rt.closedChapter = '';
     }
     if (changed || anchorChanged) {
@@ -6335,7 +6436,7 @@ async function manualAdvanceBeat() {
     await patchMain({ [KEY_BEAT]: beat + 1, [KEY_BEAT_DONE]: false });
     const rt = settings().run;
     rt.focusBeat = beat + 1;
-    rt.beatAt = aiMessageCount();
+    markBeatTurn(rt);
     rt.outlineReceipt = null;
     rt.outlineHold = '';
     save();
@@ -6705,7 +6806,7 @@ async function manualRewindBeat() {
     await patchMain({ [KEY_BEAT]: target, [KEY_BEAT_DONE]: false, [KEY_CHAPTER_DONE]: false, [KEY_READY]: false });
     const rt = settings().run;
     rt.focusBeat = target;
-    rt.beatAt = aiMessageCount();          // 退回来之后别急着又推上去
+    markBeatTurn(rt);          // 退回来之后别急着又推上去
     rt.focusBeatSince = aiMessageCount();
     rt.focusStale = '';
     rt.landedHold = '';
@@ -6728,7 +6829,7 @@ async function manualRewindInterludeBeat() {
     await patchInterlude({ [IL.beat]: target, [IL.beatDone]: false, [IL.ready]: false });
     const rt = settings().run;
     rt.focusInterlude = target;
-    rt.beatAt = aiMessageCount();
+    markBeatTurn(rt);
     save();
     syncMainInjection();
     render();
@@ -6744,7 +6845,7 @@ async function manualAdvanceInterludeBeat() {
     await patchInterlude({ [IL.beat]: beat + 1, [IL.beatDone]: false });
     const rt = settings().run;
     rt.focusInterlude = beat + 1;
-    rt.beatAt = aiMessageCount();
+    markBeatTurn(rt);
     save();
     syncMainInjection();
     render();
@@ -6762,7 +6863,7 @@ async function endInterludeNow() {
     // 手动按钮不受自动节奏的冷却限制：用户说了算
     rt.lastGenerateAt = 0;
     rt.aftermathAt = aiMessageCount();
-    rt.beatAt = rt.aftermathAt;
+    markBeatTurn(rt, rt.aftermathAt);
     await rememberInterlude(chapter);
     await switchMode('main', { quiet: true });
     if (!s.autoChapter) {
@@ -6849,7 +6950,7 @@ async function saveInterludeFromForm() {
     if (changed) {
         const rt = settings().run;
         rt.focusInterlude = 1;
-        rt.beatAt = aiMessageCount();
+        markBeatTurn(rt);
         save();
     }
     syncMainInjection();
@@ -7403,6 +7504,7 @@ function init() {
     makeBubble();
     makePanel();
     coop = createCoopSystem({
+        worldInfoSettings: () => ({ charLore: world_info?.charLore, globalSelect: selected_world_info }),
         uiContainer: panel.querySelector('.sd-coop-content'),
         openPanel: () => { settings().tab = 'coop'; save(); open(); },
         ask: askCoop,

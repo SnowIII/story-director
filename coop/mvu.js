@@ -237,41 +237,50 @@ export function detectJsonPatchTag(context,messages=[],lorebookTexts=[],fallback
             }
         }
     }
+    const local=Array.isArray(lorebookTexts)?lorebookTexts:lorebookTexts?.local;
+    return metadataPatchTag(cardPatchSources(context),local,lorebookTexts?.global) ?? fallback;
+}
+
+export function cardPatchSources(context) {
     const group=context?.groupId?(context.groups || []).find(g=>String(g.id)===String(context.groupId)):null;
     const cards=group?(context.characters || []).filter(c=>(group.members || []).includes(c?.avatar)):
         [context?.characters?.[context?.characterId]].filter(Boolean);
-    const tier1=[], tier2=[], push=(list,value)=>{if(typeof value==='string' && value) list.push(value);};
+    const greetings=[], instructions=[], regex=[], push=(list,value)=>{if(typeof value==='string' && value) list.push(value);};
     for(const card of cards) {
-        push(tier1,card.data?.first_mes);push(tier1,card.first_mes);
+        push(greetings,card.data?.first_mes);push(greetings,card.first_mes);
     }
-    if(Array.isArray(lorebookTexts)) for(const text of lorebookTexts) push(tier1,text);
     for(const card of cards) {
         const rawEntries=card.data?.character_book?.entries;
         const entries=Array.isArray(rawEntries)?rawEntries:object(rawEntries)?Object.values(rawEntries):[];
         for(const entry of entries) {
             if(!entry || entry.disable===true || entry.enabled===false) continue;
-            push(tier1,entry.content);
+            push(instructions,entry.content);
         }
     }
     for(const card of cards) {
         for(const field of ['system_prompt','post_history_instructions','description']) {
-            push(tier1,card.data?.[field]);push(tier1,card[field]);
+            push(instructions,card.data?.[field]);push(instructions,card[field]);
         }
     }
     for(const card of cards) {
         for(const s of card.data?.extensions?.regex_scripts || []) {
             if(!s || s.disabled===true || s.enabled===false) continue;
-            push(tier2,s.findRegex);
+            push(regex,s.findRegex);
         }
     }
-    for(const tier of [tier1,tier2]) {
+    return {greetings,instructions,regex};
+}
+
+export function metadataPatchTag({greetings,instructions,regex},local=[],global=[]) {
+    for(const tier of [[...greetings,...local,...instructions],regex,global]) {
         let firstOpen=null;
         for(const text of tier) {
-            const {pair,open}=scanPatchTagMeta(text,{isRegex:tier===tier2});
+            if(typeof text!=='string') continue;
+            const {pair,open}=scanPatchTagMeta(text,{isRegex:tier===regex});
             if(pair) return pair;
             if(!firstOpen && open) firstOpen=open;
         }
         if(firstOpen) return firstOpen;
     }
-    return fallback;
+    return null;
 }

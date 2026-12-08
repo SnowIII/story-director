@@ -134,6 +134,18 @@ test('round contract includes current state, nonce and both MVU output syntaxes'
     assert.ok(!h.runtime.injection().includes(snapshot.nonce));
     h.messages.push({is_user:true,mes:'新的互动。'});assert.equal(h.runtime.variableContract(),'');
 });
+test('the current turn requests a standalone scene check only on the director channel',async t=>{
+    const h=await setup(t,{mode:'coop'});
+    const snapshot=await h.begin();
+    snapshot.sceneCheckRequired=true;
+    assert.equal(h.runtime.turnContext().requiresDirectorReport,false);
+    snapshot.reportChannel='director';
+    assert.equal(h.runtime.turnContext().requiresDirectorReport,true);
+    assert.match(h.runtime.injection(),/<CoopReport>/);
+    h.messages.push({is_user:true,mes:'下一轮。'});
+    assert.equal(h.runtime.turnContext(),null);
+    assert.doesNotMatch(h.runtime.injection(),/<CoopReport>/);
+});
 for(const injectContract of [false,true]) test('shared variable slot receives Coop rules even without a main beat, main contract='+injectContract,()=>{
     const profile={id:'a',name:'画家',aliases:[],mode:'coop',affinity:7,rank:0,lock:null,traits:[],boundaries:[]};
     const report=reportContract([profile],null,{nonce:'current-turn'},false),slots={};
@@ -144,11 +156,29 @@ for(const injectContract of [false,true]) test('shared variable slot receives Co
         rootOf:()=>({}),mainOf,beatsOf,currentBeat,
         SLOT:{main:'main',threads:'threads',interludes:'interludes',contract:'contract',coop:'coop'},
         setExtensionPrompt:(name,value)=>{slots[name]=value;},extension_prompt_types:{IN_CHAT:1},extension_prompt_roles:{SYSTEM:1},
-        coop:{variableContract:()=>report,injection:()=> 'scene'},panel:null,console});
+        coop:{turnContext:()=>({requiresDirectorReport:false}),variableContract:()=>report,
+            injection:()=> '已确认记忆：她在文档里见到过 <CoopReport> 标签。'},panel:null,console});
     vm.runInContext(source.slice(start,end),context);context.syncMainInjection();
     assert.ok(slots.contract.includes('current-turn'));assert.ok(slots.contract.includes('/故事导演/Coop/回报'));
     assert.ok(!slots.contract.includes('不要写任何 `故事导演.*` 回报'));
-    assert.equal(slots.coop,'scene');
+    assert.match(slots.coop,/<CoopReport>/);
+    assert.doesNotMatch(slots.contract,/<CoopReport>/);
+    if(injectContract) assert.match(slots.contract,/不输出独立报告标签/);
+});
+test('empty-beat instructions route affinity updates and standalone director reports independently',()=>{
+    for(const extra of [false,true]) for(const report of [false,true]) {
+        const contract=renderContractSection({hasCoop:true,hasCoopDirectorReport:report,landingBy:extra?'extra':''}).join('\n');
+        if(extra) {
+            assert.match(contract,/好感数值由额外变量模型更新/);
+            assert.match(contract,/讲故事的人不写 <UpdateVariable>/);
+            assert.doesNotMatch(contract,/合并到回复末尾的 <UpdateVariable>/);
+        } else assert.match(contract,/合并到回复末尾的 <UpdateVariable>/);
+        assert.equal(contract.includes('<CoopReport>'),report);
+        assert.equal(contract.includes('不输出独立报告标签'),!report);
+    }
+    const reportOnly=renderContractSection({hasCoop:false,hasCoopDirectorReport:true}).join('\n');
+    assert.match(reportOnly,/<CoopReport>/);
+    assert.doesNotMatch(reportOnly,/好感|不要写任何/);
 });
 test('parseReports accepts json_patch, json-patch and custom inner tags while keeping safety guards',()=>{
     const report={nonce:'current',...proposal(2)};
@@ -257,9 +287,4 @@ test('parseReports and runtime reject inner fences, ~~~ fences, nested builds, s
     assert.equal(h.profile().affinity,2);
     assert.equal(h.messages[idx].mes,'<content>她放松了。</content><UpdateVariable><json_patch>[{"value":"<CoopReport>示例"}]</json_patch></UpdateVariable>真实尾巴。');
     assert.equal(sourceMap(h.messages).get(h.messages[idx].sd_coop_id).version,beforeVer);
-    // Main contract aligns with director CoopReport when scene queue check is active
-    assert.ok(!renderContractSection({beat:'',hasCoop:true,hasCoopDirectorReport:true}).join('\n').includes('不输出独立报告标签'));
-    assert.ok(renderContractSection({beat:'',landingBy:'extra',hasCoop:true,hasCoopDirectorReport:true}).join('\n').includes('额外变量模型'));
-    assert.ok(renderContractSection({beat:'',landingBy:'extra',hasCoop:true,hasCoopDirectorReport:true}).join('\n').includes('<CoopReport>'));
-    assert.ok(renderContractSection({beat:'',hasCoop:true,hasCoopDirectorReport:false}).join('\n').includes('不输出独立报告标签'));
 });

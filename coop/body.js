@@ -23,17 +23,20 @@ function matchCloseTagAt(text,pos,lowerTag) {
     while(j<text.length && /\s/.test(text[j])) j++;
     return text[j]==='>'?j+1:-1;
 }
+// JS and JSON strings both escape the next character with a backslash.
+function quotedEnd(text, start, limit) {
+    const quote=text[start];
+    for(let i=start+1;i<limit;i++) {
+        if(text[i]==='\\') i++;
+        else if(text[i]===quote) return i+1;
+    }
+    return limit;
+}
 function findCloseTag(text,from,lowerTag,{jsonStrings=false,nested=false}={}) {
-    let inString=false, depth=1;
+    let depth=1;
     for(let i=from;i<text.length;) {
         const ch=text[i];
-        if(jsonStrings && inString) {
-            if(ch==='\\') i+=2;
-            else if(ch==='"') {inString=false;i++;}
-            else i++;
-            continue;
-        }
-        if(jsonStrings && ch==='"') {inString=true;i++;continue;}
+        if(jsonStrings && ch==='"') {i=quotedEnd(text,i,text.length);continue;}
         if(ch==='<') {
             if(text[i+1]==='/') {
                 const end=matchCloseTagAt(text,i,lowerTag);
@@ -53,16 +56,9 @@ function findCloseTag(text,from,lowerTag,{jsonStrings=false,nested=false}={}) {
 }
 function findCoopReportClose(text,from) {
     const jsonStrings=startsWithJson(text,from);
-    let inString=false;
     for(let i=from;i<text.length;) {
         const ch=text[i];
-        if(jsonStrings && inString) {
-            if(ch==='\\') i+=2;
-            else if(ch==='"') {inString=false;i++;}
-            else i++;
-            continue;
-        }
-        if(jsonStrings && ch==='"') {inString=true;i++;continue;}
+        if(jsonStrings && ch==='"') {i=quotedEnd(text,i,text.length);continue;}
         if(ch==='<') {
             const close=matchCloseTagAt(text,i,'coopreport');
             if(close>=0) return {start:i,end:close};
@@ -74,16 +70,9 @@ function findCoopReportClose(text,from) {
     return null;
 }
 function findCloseTagOrUv(text,from,lowerTag) {
-    let inString=false;
     for(let i=from;i<text.length;) {
         const ch=text[i];
-        if(inString) {
-            if(ch==='\\') i+=2;
-            else if(ch==='"') {inString=false;i++;}
-            else i++;
-            continue;
-        }
-        if(ch==='"') {inString=true;i++;continue;}
+        if(ch==='"') {i=quotedEnd(text,i,text.length);continue;}
         if(ch==='<' && text[i+1]==='/') {
             const end=matchCloseTagAt(text,i,lowerTag);
             if(end>=0) return {end,uvEnd:-1};
@@ -147,19 +136,32 @@ function findFenceEnd(text,pos,fence,limit=text.length) {
     }
     return limit;
 }
+// Quoted values, fenced examples and JS comments are opaque to each variable-block scanner.
+function variableTokenEnd(text, pos, limit) {
+    const ch=text[pos];
+    if(ch==='/') {
+        if(text[pos+1]==='/') {
+            let i=pos+2;
+            while(i<limit && !/[\r\n\u2028\u2029]/.test(text[i])) i++;
+            return i;
+        }
+        if(text[pos+1]==='*') {
+            const close=text.indexOf('*/',pos+2);
+            return close<0?limit:Math.min(close+2,limit);
+        }
+    }
+    const fence=matchFenceAt(text,pos);
+    if(fence) return findFenceEnd(text,pos,fence,limit);
+    // Some cards write short English notes between blocks (e.g. "Alice's album").
+    if(ch==="'" && /[a-z]/i.test(text[pos-1] || '') && /[a-z]/i.test(text[pos+1] || '')) return pos;
+    if(ch==='"' || ch==="'" || ch==='`') return quotedEnd(text,pos,limit);
+    return pos;
+}
 function scanVariableEnd(text,from) {
-    let quote='';
     for(let i=from;i<text.length;) {
         const ch=text[i];
-        if(quote) {
-            if(ch==='\\') i+=2;
-            else if(ch===quote) {quote='';i++;}
-            else i++;
-            continue;
-        }
-        const fence=matchFenceAt(text,i);
-        if(fence) {i=findFenceEnd(text,i,fence);continue;}
-        if(ch==='"' || ch==="'") {quote=ch;i++;continue;}
+        const tokenEnd=variableTokenEnd(text,i,text.length);
+        if(tokenEnd>i) {i=tokenEnd;continue;}
         if(ch==='<') {
             const uvEnd=matchCloseTagAt(text,i,'updatevariable');
             if(uvEnd>=0) return uvEnd;
@@ -215,7 +217,10 @@ export function instructionSourceVariants(body,blocks) {
 }
 
 const LEGACY_VARIABLE_PAYLOAD_START=/^\s*(?:<(?:Analysis|JSONPatch)\b|_\.(?:set|add|assign|insert)\s*\(|\[\s*\{)/i;
-const VARIABLE_PAYLOAD_START=/^\s*(?:<(?:Analysis|JSON[_-]?Patch)(?=[\s>/])|<(?!content(?=[\s>/]))[a-zA-Z_][\w-]*\b[^<>]*>\s*\[\s*(?:\{|\])|_\.(?:set|add|assign|insert)\s*\(|\[\s*\{|`{3,}|~{3,})/i;
+const PREVIOUS_VARIABLE_PAYLOAD_START=/^\s*(?:<(?:Analysis|JSON[_-]?Patch)(?=[\s>/])|<(?!content(?=[\s>/]))[a-zA-Z_][\w-]*\b[^<>]*>\s*\[\s*(?:\{|\])|_\.(?:set|add|assign|insert)\s*\(|\[\s*\{|`{3,}|~{3,})/i;
+const ADDITIONAL_PAYLOAD_START=/^\s*(?:\/[*/]|<(?:build|think|thinking)(?=[\s>/])|_\.(?:remove|delete|unset)\s*\()/i;
+const VARIABLE_PAYLOAD_START=new RegExp(PREVIOUS_VARIABLE_PAYLOAD_START.source+'|'+ADDITIONAL_PAYLOAD_START.source,'i');
+const ADDED_VARIABLE_BLOCK=new RegExp('<UpdateVariable(?=[\\s>/])[^<>]*>'+ADDITIONAL_PAYLOAD_START.source.slice(1),'i');
 
 function scanTopLevel(raw,{ignoreFences=false,keepInstructions=false,payloadStart=VARIABLE_PAYLOAD_START}={}) {
     let text=String(raw || '');
@@ -274,20 +279,16 @@ function scanTopLevel(raw,{ignoreFences=false,keepInstructions=false,payloadStar
     }
     return {text,analysisRanges,variableRanges,reportRanges};
 }
-function buildParenMatch(text,from,to) {
+function buildParenMatch(text,from,to,maskRanges) {
     const map=new Map(), stack=[];
     for(let i=from;i<to;) {
-        const fence=matchFenceAt(text,i);
-        if(fence) {i=findFenceEnd(text,i,fence,to);continue;}
         const ch=text[i];
-        if(ch==='"' || ch==="'" || ch==='`') {
-            i++;
-            while(i<to) {
-                if(text[i]==='\\') i+=2;
-                else if(text[i]===ch) {i++;break;}
-                else i++;
-            }
-            continue;
+        const tokenEnd=variableTokenEnd(text,i,to);
+        if(tokenEnd>i) {
+            // The command extractor reads the original arguments. Preserve argument strings,
+            // but blank comments inside calls before matching or splitting those arguments.
+            if(ch==='/' && stack.length) maskRanges.push([i,tokenEnd]);
+            i=tokenEnd;continue;
         }
         if(ch==='<') {
             const open=matchOpenTagAt(text,i);
@@ -322,27 +323,16 @@ export function innerTagBlocks(block) {
     const cmdRe=/_\.(?:set|insert|assign|add|remove|delete|unset)\(/y;
     let parenMatch=null;
     for(let i=open.end;i<innerEnd;) {
-        const fence=matchFenceAt(text,i);
-        if(fence) {
-            const end=findFenceEnd(text,i,fence,innerEnd);
-            maskRanges.push([i,end]);i=end;continue;
-        }
         const ch=text[i];
-        if(ch==='"' || ch==="'") {
-            let j=i+1;
-            while(j<innerEnd) {
-                if(text[j]==='\\') j+=2;
-                else if(text[j]===ch) {j++;break;}
-                else j++;
-            }
-            const end=Math.min(j,innerEnd);
-            maskRanges.push([i,end]);i=end;continue;
+        const tokenEnd=variableTokenEnd(text,i,innerEnd);
+        if(tokenEnd>i) {
+            maskRanges.push([i,tokenEnd]);i=tokenEnd;continue;
         }
         if(ch==='_' && text[i+1]==='.') {
             cmdRe.lastIndex=i;
             const m=cmdRe.exec(text);
             if(m) {
-                if(!parenMatch) parenMatch=buildParenMatch(text,open.end,innerEnd);
+                if(!parenMatch) parenMatch=buildParenMatch(text,open.end,innerEnd,maskRanges);
                 const openParen=i+m[0].length-1, closeParen=parenMatch.get(openParen);
                 if(closeParen===undefined) {maskRanges.push([i,openParen+1]);i=openParen+1;continue;}
                 i=closeParen+1;
@@ -394,9 +384,7 @@ export function directorReportBlocks(body) {
     return reportRanges.filter(r=>r.closed && !variableRanges.some(v=>r.from>=v.from && r.from<v.to))
         .map(r=>text.slice(r.innerFrom,r.innerTo));
 }
-export function visibleBody(body,{keepImagePlaceholders=false,keepInstructions=false,keepStatusPlaceholders=false,legacyPatchStart=false}={}) {
-    const {text,analysisRanges,variableRanges,reportRanges}=scanTopLevel(body,{keepInstructions,
-        payloadStart:legacyPatchStart?LEGACY_VARIABLE_PAYLOAD_START:VARIABLE_PAYLOAD_START});
+function hiddenIntervals({analysisRanges,variableRanges,reportRanges}) {
     const topReports=reportRanges.filter(r=>!variableRanges.some(v=>r.from>=v.from && r.from<v.to)).map(r=>[r.from,r.to]);
     const intervals=[...analysisRanges,...variableRanges.map(r=>[r.from,r.to]),...topReports].sort((a,b)=>a[0]-b[0]);
     const merged=[];
@@ -404,8 +392,14 @@ export function visibleBody(body,{keepImagePlaceholders=false,keepInstructions=f
         if(merged.length && from<=merged[merged.length-1][1]) merged[merged.length-1][1]=Math.max(merged[merged.length-1][1],to);
         else merged.push([from,to]);
     }
+    return merged;
+}
+function bodyFromIntervals(text, intervals, {keepImagePlaceholders, keepStatusPlaceholders}) {
     let result=text;
-    for(const [from,to] of merged.reverse()) result=result.slice(0,from)+result.slice(to);
+    for(let i=intervals.length-1;i>=0;i--) {
+        const [from,to]=intervals[i];
+        result=result.slice(0,from)+result.slice(to);
+    }
     result=result
         .replace(/<story_director_status\b[^>]*>[\s\S]*?<\/story_director_status\s*>/gi,'')
         .replace(/<!--\s*故事导演自检[\s\S]*?-->/gi,'')
@@ -416,6 +410,12 @@ export function visibleBody(body,{keepImagePlaceholders=false,keepInstructions=f
     return result.replace(/\r\n?/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
 }
 
+export function visibleBody(body,options={}) {
+    const scan=scanTopLevel(body,{keepInstructions:options.keepInstructions,
+        payloadStart:options.legacyPatchStart?LEGACY_VARIABLE_PAYLOAD_START:VARIABLE_PAYLOAD_START});
+    return bodyFromIntervals(scan.text,hiddenIntervals(scan),options);
+}
+
 export function evidenceText(body,options) {
     return visibleBody(body,options).replace(/\s+/gu,' ').trim();
 }
@@ -423,8 +423,28 @@ export function hasEvidence(body,quote) {
     const expected=evidenceText(quote);
     return !!expected && evidenceText(body).includes(expected);
 }
+function normalizeFingerprint(visible) {
+    return visible.replace(/\s+/gu,' ').trim().replace(/\s*(<\/?[\p{L}_][^>]*>)\s*/gu,'$1');
+}
 export function fingerprintBody(body,options) {
-    return evidenceText(body,options).replace(/\s*(<\/?[\p{L}_][^>]*>)\s*/gu,'$1');
+    return normalizeFingerprint(visibleBody(body,options));
+}
+
+// 0.49.3 已认识自定义 Patch 标签，但尚未识别注释、think 和清除命令开头的载荷。
+// 只为混有多个变量块的消息补这一代指纹。单个新开头已经由 legacyPatchStart 覆盖。
+export function previousPatchFingerprint(body,options={}) {
+    const raw=String(body || '');
+    if(!ADDED_VARIABLE_BLOCK.test(raw) || !/<UpdateVariable\b[\s\S]*<UpdateVariable\b/i.test(raw)) return null;
+    const previous=scanTopLevel(raw,{keepInstructions:options.keepInstructions,payloadStart:PREVIOUS_VARIABLE_PAYLOAD_START});
+    const oldRanges=hiddenIntervals(previous);
+    const currentRanges=hiddenIntervals(scanTopLevel(raw,{keepInstructions:options.keepInstructions}));
+    // 旧指纹只有在涵盖全部现存正文时才能证明楼层身份。
+    let i=0;
+    for(const [from,to] of oldRanges) {
+        while(i<currentRanges.length && currentRanges[i][1]<=from) i++;
+        if(i===currentRanges.length || currentRanges[i][0]>from || currentRanges[i][1]<to) return null;
+    }
+    return normalizeFingerprint(bodyFromIntervals(previous.text,oldRanges,options));
 }
 
 /** Reconstruct only known presentation edits; never trust a claimed old hash. */
