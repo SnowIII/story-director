@@ -63,7 +63,7 @@ function fixture(overrides = {}) {
     const names = ['finishChapter', 'evaluateDirector', 'endInterludeNow', 'switchMode', 'rememberChapter',
         'rememberInterlude', 'archiveFinishedEpic', 'rememberRetiredEpic', 'epicIsArchived', 'ensureClosingChapter',
         'generateEpic', 'applyEpic', 'antiRepeatBlock', 'buildUserPrompt', 'chaptersPerEpic', 'renderSetTab',
-        'markGenerated', 'blockedByCooldown'];
+        'markGenerated', 'markBeatTurn', 'blockedByCooldown'];
     vm.runInContext('let evaluating = false, closingChapterTask = null;\n' + names.map(functionSource).join('\n'), context);
     return { context, s, main, epic, calls, notices, cancelled,
         switchChat: () => { scope = 'other'; }, generation: ok => { generated = ok; } };
