@@ -69,53 +69,51 @@ export function createHost(hooks={}) {
             return (ctx.chat || []).slice(-10).some(m=>!m.is_system &&
                 (mentionsProfile(profile,m.name,profiles) || mentionsProfile(profile,visibleBody(m.mes),profiles)));
         },
-        async lorebookTexts() {
+        lorebookNames() {
             const ctx=hostContext(), helper=globalThis.window?.TavernHelper;
             const group=ctx.groupId?(ctx.groups || []).find(g=>String(g.id)===String(ctx.groupId)):null;
             const cards=group?(ctx.characters || []).filter(c=>(group.members || []).includes(c?.avatar)):
                 [ctx.characters?.[ctx.characterId]].filter(Boolean);
-            let charBooks=null;
-            try {if(typeof helper?.getCharWorldbookNames==='function') charBooks=helper.getCharWorldbookNames('current');} catch { /* ignore */ }
-            let globalBooks=[];
-            try {if(typeof helper?.getGlobalWorldbookNames==='function') globalBooks=helper.getGlobalWorldbookNames() || [];} catch { /* ignore */ }
-            const avatars=new Set(cards.map(c=>c?.avatar).filter(Boolean));
-            const charLore=ctx.world_info?.charLore || ctx.extensionSettings?.world_info?.charLore;
-            const nativeExtra=(Array.isArray(charLore)?charLore:[]).filter(item=>avatars.has(item?.name))
-                .flatMap(item=>Array.isArray(item?.extraBooks)?item.extraBooks:[]);
-            const names=[...new Set([
-                ...cards.map(c=>c?.data?.extensions?.world),
-                charBooks?.primary,
-                ...(Array.isArray(charBooks?.additional)?charBooks.additional:[]),
-                ...nativeExtra,
-                ctx.chatMetadata?.world_info,
-                ...(Array.isArray(globalBooks)?globalBooks:[]),
-                ...(Array.isArray(ctx.world_info?.globalSelect)?ctx.world_info.globalSelect:[]),
-                ...(Array.isArray(ctx.extensionSettings?.world_info?.globalSelect)?ctx.extensionSettings.world_info.globalSelect:[]),
-            ].map(v=>typeof v==='string'?v.trim():'').filter(v=>v && v!=='故事导演'))];
-            const rawEntries=raw=>Array.isArray(raw)?raw:object(raw)?Object.values(raw):[];
-            const enabledTexts=entries=>{
-                const out=[];
-                for(const entry of entries) {
-                    if(!entry || entry.disable===true || entry.enabled===false) continue;
-                    if(typeof entry.content==='string' && entry.content) out.push(entry.content);
-                }
-                return out;
-            };
-            const texts=[];
-            for(const name of names) {
-                let entries=[];
+            const native=this.worldInfoSettings?.() || ctx.world_info || ctx.extensionSettings?.world_info || {};
+            const list=value=>Array.isArray(value)?value:[];
+            const local=[], global=[];
+            for(const card of cards) {
+                local.push(card.data?.extensions?.world);
                 try {
-                    if(typeof helper?.getWorldbook==='function') entries=rawEntries(await helper.getWorldbook(name));
-                } catch { /* ignore */ }
-                if(!entries.length && typeof ctx.loadWorldInfo==='function') {
-                    try {entries=rawEntries((await ctx.loadWorldInfo(name))?.entries);} catch { /* ignore */ }
+                    const books=helper?.getCharWorldbookNames?.(group?card.avatar:'current');
+                    local.push(books?.primary,...list(books?.additional));
+                } catch { /* Native bindings are also available without the helper. */ }
+                const filename=card.avatar?.replace(/\.[^/.]+$/,'');
+                for(const binding of list(native.charLore)) {
+                    if(binding?.name && (binding.name===filename || binding.name===card.avatar)) local.push(...list(binding.extraBooks));
                 }
-                if(!entries.length && ctx.world_info?.[name]?.entries) {
-                    entries=rawEntries(ctx.world_info[name].entries);
-                }
-                texts.push(...enabledTexts(entries));
             }
-            return texts;
+            local.push(ctx.chatMetadata?.world_info);
+            try {global.push(...list(helper?.getGlobalWorldbookNames?.()));} catch { /* native fallback below */ }
+            global.push(...list(native.globalSelect));
+            const names=entries=>[...new Set(entries.map(name=>typeof name==='string'?name.trim():'').filter(name=>name && name!=='故事导演'))];
+            const localNames=names(local);
+            return {local:localNames,global:names(global).filter(name=>!localNames.includes(name))};
+        },
+        async lorebookTexts(names,onUnavailable) {
+            const ctx=hostContext(), helper=globalThis.window?.TavernHelper;
+            if(!names) {
+                const books=this.lorebookNames();
+                names=[...books.local,...books.global];
+            }
+            const rawEntries=raw=>Array.isArray(raw)?raw:object(raw)?Object.values(raw):null;
+            const texts=await Promise.all(names.map(async name=>{
+                let entries=null;
+                try {entries=rawEntries(await helper?.getWorldbook?.(name));} catch { /* try native loader */ }
+                if(!entries?.length) {
+                    try {entries=rawEntries((await ctx.loadWorldInfo?.(name))?.entries) ?? entries;} catch { /* try resident copy */ }
+                    if(!entries?.length) entries=rawEntries(ctx.world_info?.[name]?.entries) ?? entries;
+                }
+                if(!entries) onUnavailable?.();
+                return (entries || []).filter(entry=>entry && entry.disable!==true && entry.enabled!==false)
+                    .map(entry=>entry.content).filter(content=>typeof content==='string' && content);
+            }));
+            return texts.flat();
         },
         ...hooks
     };

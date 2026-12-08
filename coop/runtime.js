@@ -6,7 +6,7 @@ import {validateAffinityProposal} from './affinity.js';
 import {continuity,publicMemory} from './history.js';
 import {ensureMessageIds,sourceMap,sourceForId,ref,references,parseReports,inspectVariableReports,stripReport,uuid,modelJson,matchesSourceVersion,matchesUserVersion} from './messages.js';
 import {designMessages,renderScene,reportContract,affinityContract,directorReportContract,sceneQueueContract,archiveSystemPrompt} from './prompts.js';
-import {extraModel,readMvuReport,createMvuSync,readMvuAffinity,mvuCharacterKeys,detectJsonPatchTag} from './mvu.js';
+import {extraModel,readMvuReport,createMvuSync,readMvuAffinity,mvuCharacterKeys,detectJsonPatchTag,cardPatchSources,metadataPatchTag} from './mvu.js';
 import {affinityActivity} from './activity.js';
 import {hasEvidence} from './body.js';
 
@@ -16,7 +16,7 @@ export class CoopRuntime {
         this.job=null;this.notices=[];this.currentNotice=null;this.reportedErrors=new WeakSet();this.archiveCheckTask=null;
         this.listeners=new Set();this.scene=false;this.lease=null;
         this.disposed=false;this.queue=Promise.resolve();this.lastAutoFailure=0;this.pendingMvuReports=new Map();
-        this.prepareSeq=0;
+        this.prepareSeq=0;this.patchTagRevision=0;this.patchTagCache=null;
         this.affinityOutcomes=new Map();this.pendingCharacters=[];
         this.retryAttempts=new Set();
         this.usesMvuAffinity=host.affinityAuthority==='mvu';this.mvuLive=null;
@@ -95,7 +95,7 @@ export class CoopRuntime {
         this.loading=task;return task;
     }
     async loadNow() {
-        this.prepareSeq++;
+        this.prepareSeq++;this.invalidatePatchTag();
         this.abort();
         this.snapshot=null;this.snapshots.clear();this.pendingMvuReports.clear();this.affinityOutcomes.clear();this.pendingCharacters=[];this.retryAttempts.clear();
         this.channel?.close();this.channel=null;
@@ -387,6 +387,36 @@ export class CoopRuntime {
         this.archiveCheckTask=task;
         return task;
     }
+    invalidatePatchTag() {
+        this.patchTagRevision++;
+        this.patchTagCache=null;
+    }
+    metadataPatchTag(ctx) {
+        const books=this.host.lorebookNames?.(), card=cardPatchSources(ctx);
+        // Compare source strings by value without serializing the contents of a large card every turn.
+        const inputs=[this.store.scope,JSON.stringify(books),...card.greetings,null,...card.instructions,null,...card.regex];
+        const cached=this.patchTagCache;
+        if(cached && inputs.length===cached.inputs.length && inputs.every((value,i)=>value===cached.inputs[i])) return cached.task;
+        const entry={inputs};
+        this.patchTagCache=entry;
+        entry.task=(async()=>{
+            let complete=true;
+            const read=async names=>{
+                if(names?.length===0 || !this.host.lorebookTexts) return [];
+                try { return await this.host.lorebookTexts(names,()=>{complete=false;}) || []; }
+                catch {complete=false;return [];}
+            };
+            const local=await read(books?.local);
+            let tag=metadataPatchTag(card,local);
+            if(!tag && books?.global?.length && this.patchTagCache===entry) {
+                tag=detectJsonPatchTag(null,[],await read(books.global),null);
+            }
+            // On a failed read use the available evidence for this turn and retry next time.
+            if(!complete && this.patchTagCache===entry) this.patchTagCache=null;
+            return tag;
+        })();
+        return entry.task;
+    }
     async prepare() {
         if(!this.store.document || this.store.scope!==this.host.scope() || this.store.readonly) return;
         const generation=this.store.generation,scope=this.store.scope,seq=++this.prepareSeq;
@@ -409,16 +439,13 @@ export class CoopRuntime {
         const roster=Object.values(this.state().profiles);
         const profiles=roster.filter(p=>p.mode!=='off' && (this.host.available(p,roster) || p.id===this.event()?.characterId));
         const byExtra=extraModel(this.host.context());
-        const ctx=this.host.context(),messages=this.host.messages();
-        let patchTag=detectJsonPatchTag(null,messages,[],null);
-        if(!patchTag) {
-            let lorebookTexts=[];
-            if(typeof this.host.lorebookTexts==='function') {
-                try {lorebookTexts=await this.host.lorebookTexts();} catch {}
-                if(!sameChat()) return;
-            }
-            patchTag=detectJsonPatchTag(ctx,[],lorebookTexts,null);
-        }
+        let patchTag, revision;
+        do {
+            revision=this.patchTagRevision;
+            patchTag=detectJsonPatchTag(null,this.host.messages(),[],null);
+            if(!patchTag) patchTag=await this.metadataPatchTag(this.host.context());
+            if(!sameChat()) return;
+        } while(revision!==this.patchTagRevision);
         const snapshot={nonce:'turn-'+uuid(),scope:this.store.scope,userId:user.id,userVersion:user.version,
             byExtra,reportProducer:byExtra?'external':'inline',reportChannel:'mvu',completionPolicy:'scene-closed-v1',
             patchTag:patchTag || null,roles:{},event:null};
@@ -436,16 +463,18 @@ export class CoopRuntime {
         while(this.snapshots.size>80) this.snapshots.delete(this.snapshots.keys().next().value);
         this.changed();
     }
-    injection() {
+    injection(turn=this.turnContext()) {
         if(!this.state()) return '';
         const event=this.event(), parts=[];
-        const user=[...this.store.sources().values()].filter(s=>s.isUser).at(-1);
-        const held=event && event.playedUsers.includes(user?.id) && !['waiting_user','waiting_route'].includes(event.phase);
-        if(event) parts.push(held?'【Coop 等待新的用户互动】本次用户互动已推进过一幕，只接住当前余温，不演下一幕，不代替用户回应。':
-            renderScene(this.state().profiles[event.characterId],event));
-        const turn=this.turnContext();
-        if(turn?.event) parts.push(directorReportContract(turn.event,this.snapshot));
-        else if(turn && this.snapshot.sceneCheckRequired && this.snapshot.reportChannel==='director') parts.push(sceneQueueContract(this.snapshot));
+        if(event) {
+            const user=[...this.store.sources().values()].filter(s=>s.isUser).at(-1);
+            const held=event.playedUsers.includes(user?.id) && !['waiting_user','waiting_route'].includes(event.phase);
+            parts.push(held?'【Coop 等待新的用户互动】本次用户互动已推进过一幕，只接住当前余温，不演下一幕，不代替用户回应。':
+                renderScene(this.state().profiles[event.characterId],event));
+        }
+        if(turn?.requiresDirectorReport) {
+            parts.push(turn.event?directorReportContract(turn.event,this.snapshot):sceneQueueContract(this.snapshot));
+        }
         const roster=Object.values(this.state().profiles);
         const profiles=roster.filter(p=>p.mode!=='off' && (this.host.available(p,roster) || p.id===event?.characterId));
         const memories=profiles.map(publicMemory).filter(Boolean);
@@ -461,10 +490,10 @@ export class CoopRuntime {
         const held=event && event.playedUsers.includes(user?.id) && !['waiting_user','waiting_route'].includes(event.phase);
         const profiles=Object.values(this.state().profiles).filter(p=>p.mode!=='off' && this.snapshot.roles[p.id] && (!this.usesMvuAffinity || p.mvuReady));
         const validEvent=!held && event?.id===this.snapshot.event?.id && event?.version===this.snapshot.event?.version?event:null;
-        return {profiles,event:validEvent};
+        const requiresDirectorReport=this.snapshot.reportChannel==='director' && Boolean(validEvent || this.snapshot.sceneCheckRequired);
+        return {profiles,event:validEvent,requiresDirectorReport};
     }
-    variableContract() {
-        const turn=this.turnContext();
+    variableContract(turn=this.turnContext()) {
         if(!turn) return '';
         return this.snapshot.reportChannel==='director'?affinityContract(turn.profiles,this.snapshot,this.snapshot.byExtra):
             reportContract(turn.profiles,turn.event,this.snapshot,this.snapshot.byExtra);

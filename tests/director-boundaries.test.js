@@ -310,7 +310,8 @@ function coopModeFixture({onlyCoop=false}={}) {
     f.c.createCoopSystem=value=>{
         options=value;
         const syncMvu=Object.assign(async()=>{syncs++;},{updateLive:()=>{}});
-        return {syncMvu,occupies:()=>false,injection:()=>'<Coop>演出</Coop>',variableContract:()=>'<Coop>好感契约</Coop>'};
+        return {syncMvu,occupies:()=>false,turnContext:()=>({requiresDirectorReport:false}),
+            injection:()=>'<Coop>演出</Coop>',variableContract:()=>'<Coop>好感契约</Coop>'};
     };
     f.run(`makeBubble=()=>{};injectWandEntry=()=>{};exposeDiagnostics=()=>{};
         settings().autoInstallBook=false;settings().autoUpdateBook=false;

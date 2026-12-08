@@ -63,7 +63,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.3';
+const VERSION = '0.49.4';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -1981,8 +1981,9 @@ function syncMainInjection() {
         // ★ 0.27.11：契约**按幕给示例** —— 间章时段不该再把主线那几条命令摆在模型面前。
         // ★ 0.35.0：把「这一轮那一拍」和「谁来写变量」一起交给契约块 ——
         //   契约是唯一到得了**额外变量模型**的通道（见 landingByExtraModel 的注释）。
-        const coopContract = coop?.variableContract() || '';
-        const coopInjection = coop?.injection() || '';
+        const coopTurn = coop?.turnContext();
+        const coopContract = coop?.variableContract(coopTurn) || '';
+        const coopInjection = coop?.injection(coopTurn) || '';
         const strengthenOutline = s.strengthenOutline === true;
         const root = rootOf();
         const main = mainOf(root);
@@ -1997,7 +1998,7 @@ function syncMainInjection() {
                 beat: currentBeatLine(),
                 landingBy: landingByExtraModel() ? 'extra' : '',
                 hasCoop: !!coopContract,
-                hasCoopDirectorReport: coopInjection.includes('<CoopReport>'),
+                hasCoopDirectorReport: coopTurn?.requiresDirectorReport,
                 strengthenOutline,
                 anchor: strengthenOutline ? currentAnchor(main) : '',
                 chapterClosing,
@@ -7503,6 +7504,7 @@ function init() {
     makeBubble();
     makePanel();
     coop = createCoopSystem({
+        worldInfoSettings: () => ({ charLore: world_info?.charLore, globalSelect: selected_world_info }),
         uiContainer: panel.querySelector('.sd-coop-content'),
         openPanel: () => { settings().tab = 'coop'; save(); open(); },
         ask: askCoop,

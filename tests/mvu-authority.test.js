@@ -603,7 +603,8 @@ test('out-of-order prepare calls in the same chat cannot overwrite a newer user 
     let releaseSlow,enteredSlow;
     const slowGate=new Promise(resolve=>{releaseSlow=resolve;});
     const slowStarted=new Promise(resolve=>{enteredSlow=resolve;});
-    let calls=0;
+    let calls=0, book='旧绑定书';
+    h.host.lorebookNames=()=>({local:[book],global:[]});
     h.host.lorebookTexts=async()=>{
         calls++;
         if(calls===1) {enteredSlow();await slowGate;return ['使用 <json-patch>'];}
@@ -612,6 +613,7 @@ test('out-of-order prepare calls in the same chat cannot overwrite a newer user 
     h.messages.push({is_user:true,mes:'用户 A 的消息'});
     const pA=h.runtime.prepare();
     await slowStarted;
+    book='新绑定书';
     h.messages.push({is_user:true,mes:'用户 B 的消息'});
     await h.runtime.prepare();
     const userBId=h.messages.at(-1).sd_coop_id;
